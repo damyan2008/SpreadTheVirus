@@ -270,6 +270,7 @@ sealed class OverlayWindow : Window
 
         menu.Items.Add(Item("Sharp pixels (pixel art)", () => SetPixelated(!pixelated), isChecked: pixelated));
         menu.Items.Add(Item("Hide", () => manager.Hide(FileName)));
+        menu.Items.Add(Item("Hide all", manager.HideAll));
         menu.Items.Add(new Separator());
 
         menu.Items.Add(Item("Add image...", () => manager.AddFromDialog(this)));

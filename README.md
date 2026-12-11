@@ -32,7 +32,7 @@ The console also takes these commands:
 | `edit`             |            Toggle edit mode            |
 | `list`             | List images and whether they are shown |
 | `show <name\|all>` |        Bring back hidden images        |
-| `hide <name>`      |              Hide an image             |
+| `hide <name\|all>` |              Hide images               |
 | `quit`             |              Save and exit             |
 
 ## How playback works

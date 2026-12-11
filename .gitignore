@@ -1,0 +1,8 @@
+# Build output
+bin/
+obj/
+
+# Your images and saved layout
+assets/
+overlays.json
+overlays.json.tmp

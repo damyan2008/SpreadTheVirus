@@ -113,6 +113,21 @@ sealed class OverlayManager
         SaveNow();
     }
 
+    // Hides every image in the folder, including any still loading.
+    public void HideAll()
+    {
+        foreach (string path in Directory.EnumerateFiles(assetsDir).Where(ImageLoader.IsSupported))
+            settings.Get(Path.GetFileName(path)).Hidden = true;
+        foreach (var (name, window) in windows)
+        {
+            window.WriteTo(settings.Get(name));
+            window.Close();
+        }
+        windows.Clear();
+        Console.WriteLine("Hid all images. Type 'show all' here to bring them back.");
+        SaveNow();
+    }
+
     // name == null shows every removed image.
     public void Show(string? fileName)
     {
@@ -366,8 +381,8 @@ sealed class OverlayManager
         Console.WriteLine("Ctrl+Alt+O toggles edit mode. Console commands:");
         Console.WriteLine("  edit            toggle edit mode");
         Console.WriteLine("  list            list images and whether they are shown");
-        Console.WriteLine("  show <name|all> bring back removed images");
-        Console.WriteLine("  hide <name>     remove an image from the screen");
+        Console.WriteLine("  show <name|all> bring back hidden images");
+        Console.WriteLine("  hide <name|all> hide images");
         Console.WriteLine("  quit            save and exit (Ctrl+C works too)");
         Console.WriteLine();
     }
@@ -417,7 +432,8 @@ sealed class OverlayManager
                 Show(argument.Equals("all", StringComparison.OrdinalIgnoreCase) ? null : argument);
                 break;
             case "hide" when argument.Length > 0:
-                Hide(argument);
+                if (argument.Equals("all", StringComparison.OrdinalIgnoreCase)) HideAll();
+                else Hide(argument);
                 break;
             case "quit" or "exit":
                 Quit();
