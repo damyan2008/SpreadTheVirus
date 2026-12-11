@@ -15,9 +15,9 @@ namespace OnScreenGifs;
 // Edit mode: drag to move, wheel to resize, Ctrl+wheel for opacity, right-click for a menu.
 sealed class OverlayWindow : Window
 {
-    const double MinImageOpacity = 0.05;
-    const double SmallestWidth = 24;
-    const double LargestWidth = 6000;
+    public const double MinImageOpacity = 0.05;
+    public const double SmallestWidth = 24;
+    public const double LargestWidth = 6000;
 
     static readonly Brush HitTestBackground = Frozen(new SolidColorBrush(Color.FromArgb(1, 255, 255, 255)));
     static readonly Brush FrameBrush = Frozen(new SolidColorBrush(Color.FromRgb(0x00, 0xB4, 0xFF)));
@@ -35,26 +35,34 @@ sealed class OverlayWindow : Window
     bool pixelated;
 
     public string FilePath { get; }
-    public string FileName => Path.GetFileName(FilePath);
+    // Path relative to the assets folder, e.g. "cats/funny.gif".
+    public string Key { get; }
     public DateTime Stamp { get; private set; }
     public long CachedBytes => data.CachedBytes;
     public bool Pixelated => pixelated;
     public string Describe() => data.Describe();
+    public int NativeWidth => data.NativeWidth;
+    public int NativeHeight => data.NativeHeight;
+    public double ImageOpacity => image.Opacity;
+
+    // Width that shows one image pixel per screen pixel.
+    public double OriginalWidth => data.NativeWidth / VisualTreeHelper.GetDpi(this).DpiScaleX;
 
     // On-screen width in physical pixels (DIPs × monitor scale).
     public double DisplayWidthPx => Width * VisualTreeHelper.GetDpi(this).DpiScaleX;
 
-    public OverlayWindow(OverlayManager manager, string filePath, ImageData data, DateTime stamp,
+    public OverlayWindow(OverlayManager manager, string key, string filePath, ImageData data, DateTime stamp,
         OverlayEntry entry, bool editMode)
     {
         this.manager = manager;
+        Key = key;
         this.data = data;
         FilePath = filePath;
         Stamp = stamp;
         this.editMode = editMode;
         pixelated = entry.Pixelated;
 
-        Title = FileName;
+        Title = key;
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
         Background = Brushes.Transparent;
@@ -117,6 +125,7 @@ sealed class OverlayWindow : Window
             player.Dispose();
             this.data.Dispose();
         };
+        LocationChanged += (_, _) => manager.NotifyOverlayChanged(this);
         MouseLeftButtonDown += OnLeftDown;
         MouseRightButtonUp += OnRightUp;
         MouseWheel += OnWheel;
@@ -194,9 +203,16 @@ sealed class OverlayWindow : Window
     }
 
     void UpdateLabel() =>
-        label.Text = $"{FileName}   {Width:0} px   {image.Opacity * 100:0}%   ({data.Describe()})";
+        label.Text = $"{Key}   {Width:0} px   {image.Opacity * 100:0}%   ({data.Describe()})";
 
-    void ResizeTo(double newWidth)
+    public void MoveTo(double left, double top)
+    {
+        Left = left;
+        Top = top;
+        manager.SaveSoon();
+    }
+
+    public void ResizeTo(double newWidth)
     {
         newWidth = Math.Clamp(newWidth, SmallestWidth, LargestWidth);
         double newHeight = newWidth / aspect;
@@ -206,27 +222,31 @@ sealed class OverlayWindow : Window
         Height = newHeight;
         UpdateLabel();
         manager.SaveSoon();
+        manager.NotifyOverlayChanged(this);
         ScheduleRedecodeCheck();
     }
 
-    void SetImageOpacity(double value)
+    public void SetImageOpacity(double value)
     {
         image.Opacity = Math.Round(Math.Clamp(value, MinImageOpacity, 1), 2);
         UpdateLabel();
         manager.SaveSoon();
+        manager.NotifyOverlayChanged(this);
     }
 
-    void SetPixelated(bool on)
+    public void SetPixelated(bool on)
     {
         pixelated = on;
         ApplyScalingMode();
         manager.SaveSoon();
+        manager.NotifyOverlayChanged(this);
         ScheduleRedecodeCheck(); // sharp pixels need the full-size frames
     }
 
     void OnLeftDown(object sender, MouseButtonEventArgs e)
     {
         if (!editMode) return;
+        manager.RequestSelect(Key);
         try { DragMove(); } catch (InvalidOperationException) { }
         manager.SaveSoon();
     }
@@ -247,12 +267,11 @@ sealed class OverlayWindow : Window
         if (!editMode) return;
         e.Handled = true;
 
-        // "Original size" means one image pixel per screen pixel.
-        double dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
-        double originalWidth = data.NativeWidth / dpi;
+        double originalWidth = OriginalWidth;
+        manager.RequestSelect(Key);
 
         var menu = new ContextMenu { PlacementTarget = this };
-        menu.Items.Add(new MenuItem { Header = FileName, IsEnabled = false });
+        menu.Items.Add(new MenuItem { Header = Key, IsEnabled = false });
         menu.Items.Add(new Separator());
 
         var opacity = new MenuItem { Header = "Opacity" };
@@ -269,11 +288,12 @@ sealed class OverlayWindow : Window
         menu.Items.Add(size);
 
         menu.Items.Add(Item("Sharp pixels (pixel art)", () => SetPixelated(!pixelated), isChecked: pixelated));
-        menu.Items.Add(Item("Hide", () => manager.Hide(FileName)));
+        menu.Items.Add(Item("Hide", () => manager.Hide(Key)));
         menu.Items.Add(Item("Hide all", manager.HideAll));
         menu.Items.Add(new Separator());
 
-        menu.Items.Add(Item("Add image...", () => manager.AddFromDialog(this)));
+        menu.Items.Add(Item("Open manager window", manager.RequestWindow));
+        menu.Items.Add(Item("Add image...", () => manager.AddFromDialog(this, OverlayManager.ParentOf(Key))));
         var removed = new MenuItem { Header = "Show hidden" };
         foreach (string name in manager.HiddenNames())
             removed.Items.Add(Item(name, () => manager.Show(name)));

@@ -4,36 +4,52 @@ Shows GIFs and images from the `assets/` folder in always-on-top windows. By def
 
 ## How to run
 
+### As an exe
+
+Build a single `OnScreenGifs.exe` that includes .NET, so it runs on any 64-bit Windows PC without installing anything:
+
+```
+dotnet publish -p:PublishProfile=Exe
+```
+
+The exe lands in `publish/`. Copy it anywhere and double-click it. It keeps its `assets/` folder and `overlays.json` next to itself and creates them on the first start. The first start takes a few seconds longer, because the exe unpacks .NET to a temp folder once.
+
+### From the source
+
 Open a terminal in the `OnScreenGifs` folder:
 
 ```
 dotnet run -c Release
 ```
 
-Always use `-c Release`. A plain `dotnet run` builds a debug version that decodes GIFs about 3× slower.
+Always use `-c Release`. A plain `dotnet run` builds a debug version that decodes GIFs about 3× slower. This uses the project's own [`assets/`](assets/) folder.
 
-Put your GIFs and images in [`assets/`](assets/).
+Only one copy of the app runs at a time. Closing the manager window saves the layout and quits.
+
+## The manager window
+
+The left side lists everything in `assets/`, including folders inside folders, with a small preview of each image.
+
+- **Eye button:** shows or hides an image. On a folder, it hides everything in it if anything is showing, and otherwise shows everything.
+- **Key field:** only for images and folders directly in `assets/`. Click it and press a combination, such as Ctrl+Alt+1. That combination then shows/hides the item from any app, following the same rule as the eye button. Backspace or right-click removes it. A red field means another program already uses that combination.
+- **Drag** an image or folder onto a folder to move it. **Drop** files or folders from Explorer to copy them in.
+- **Right-click** an item for Rename, Delete (to the Recycle Bin) and Show in Explorer.
+
+The right side shows the settings of the selected image: opacity, width (with Original / 50% / 200% / 300%), screen position and sharp pixels. Changes apply to the overlay immediately. Moving an overlay in edit mode updates them, and clicking an overlay selects it in the list.
+
+The bar at the bottom shows the latest message; click it to open the full log.
 
 ## Keybinds
 
-|         Input         |                 Effect                |
-|-----------------------|---------------------------------------|
-| **Ctrl+Alt+O**        | Toggle edit mode (works from any app) |
-| Drag                  |          Move (edit mode)             |
-| Mouse wheel           |         Resize (edit mode)            |
-| Ctrl + mouse wheel    |        Opacity (edit mode)            |
-| Right-click           | Menu (edit mode): opacity, size, sharp pixels, hide, add image, show hidden, open folder, quit |
-| Ctrl+C in the console |           Save and quit               |
-
-The console also takes these commands:
-
-|       Command      |                  Effect                |
-|--------------------|----------------------------------------|
-| `edit`             |            Toggle edit mode            |
-| `list`             | List images and whether they are shown |
-| `show <name\|all>` |        Bring back hidden images        |
-| `hide <name\|all>` |              Hide images               |
-| `quit`             |              Save and exit             |
+|          Input          |                 Effect                |
+|-------------------------|---------------------------------------|
+| **Ctrl+Alt+O**          | Toggle edit mode (works from any app) |
+| Your own combinations   | Show/hide an image or folder (set in the manager window) |
+| Drag                    |          Move (edit mode)             |
+| Mouse wheel             |         Resize (edit mode)            |
+| Ctrl + mouse wheel      |        Opacity (edit mode)            |
+| Right-click             | Menu (edit mode): opacity, size, sharp pixels, hide, hide all, show hidden, open manager, quit |
+| F2 / Del / Space        | Rename / delete / show-hide the selected item in the manager window |
 
 ## How playback works
 
