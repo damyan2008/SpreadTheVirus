@@ -1,0 +1,297 @@
+using System;
+using System.Collections.Generic;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
+
+namespace OnScreenGifs;
+
+// Moves an overlay on its own, in one of two modes:
+// - Move randomly: walks in a straight line to a random point on any monitor, pauses, repeats.
+// - Follow manual path: walks the drawn points one by one, then back again (ping-pong), pausing
+//   only at both ends.
+// It turns (flips) to face the way it walks.
+//
+// Works in physical screen pixels through Win32, so a walk from one monitor to another with a
+// different scale stays correct. Targets are where the overlay's CENTER should go. The position
+// is kept as a double so slow speeds (under one pixel per frame) still move smoothly.
+sealed class Wanderer : IDisposable
+{
+    const double FacingDeadZone = 2; // px; a nearly vertical walk keeps the current facing
+
+    readonly OverlayWindow window;
+    readonly MovementSettings settings;
+    readonly DispatcherTimer pauseTimer;
+    DateTime pauseEndsUtc;
+    double cx, cy;             // the overlay's center, as we last placed it (physical px)
+    int placedLeft, placedTop; // where we last put the window, to notice outside moves
+    bool positionKnown;
+    bool running;
+    bool frozen;
+    bool disposed;
+
+    public Wanderer(OverlayWindow window, MovementSettings settings)
+    {
+        this.window = window;
+        this.settings = settings;
+        pauseTimer = new DispatcherTimer(DispatcherPriority.Normal, window.Dispatcher);
+        pauseTimer.Tick += (_, _) =>
+        {
+            pauseTimer.Stop();
+            settings.PauseRemaining = 0;
+            StartWalk();
+        };
+    }
+
+    bool PathMode => !settings.Enabled && settings.FollowPath && settings.Path is { Count: >= 2 };
+    bool ShouldMove => settings.Enabled || PathMode;
+
+    // True while it is walking (not pausing, not stopped).
+    public bool IsWalking => running && settings.TargetX != null;
+
+    // Edit mode, path drawing or an invisible window stops everything; the state is kept for later.
+    public bool Frozen
+    {
+        get => frozen;
+        set
+        {
+            if (frozen == value) return;
+            frozen = value;
+            Update();
+        }
+    }
+
+    // Starts or stops to match the settings and the window state. Call after any change.
+    public void Update()
+    {
+        bool shouldRun = ShouldMove && !frozen && !disposed && window.IsVisible;
+        if (shouldRun == running) return;
+        running = shouldRun;
+
+        if (!running)
+        {
+            MotionClock.Remove(this);
+            if (pauseTimer.IsEnabled)
+            {
+                settings.PauseRemaining = Math.Max(0, (pauseEndsUtc - DateTime.UtcNow).TotalSeconds);
+                pauseTimer.Stop();
+            }
+            return;
+        }
+
+        positionKnown = false; // it may have been dragged or moved meanwhile
+        if (settings.TargetX != null && settings.TargetY != null)
+        {
+            FaceTowardsTarget();
+            MotionClock.Add(this);
+        }
+        else StartPause(settings.PauseRemaining);
+    }
+
+    // The mode changed: drop the walk in progress and start over in the new mode.
+    public void Restart()
+    {
+        MotionClock.Remove(this);
+        pauseTimer.Stop();
+        running = false;
+        settings.TargetX = settings.TargetY = null;
+        settings.PauseRemaining = 0;
+        Update();
+    }
+
+    // Seconds of pause left, for saving.
+    public void WriteState()
+    {
+        if (pauseTimer.IsEnabled)
+            settings.PauseRemaining = Math.Round(Math.Max(0, (pauseEndsUtc - DateTime.UtcNow).TotalSeconds), 2);
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        WriteState();
+        disposed = true;
+        running = false;
+        MotionClock.Remove(this);
+        pauseTimer.Stop();
+    }
+
+    void StartPause(double seconds)
+    {
+        MotionClock.Remove(this);
+        if (seconds <= 0)
+        {
+            StartWalk();
+            return;
+        }
+        settings.PauseRemaining = seconds;
+        pauseEndsUtc = DateTime.UtcNow.AddSeconds(seconds);
+        pauseTimer.Interval = TimeSpan.FromSeconds(seconds);
+        pauseTimer.Start();
+    }
+
+    void StartWalk()
+    {
+        if (!running) return;
+        if (!PickTarget()) return;
+        FaceTowardsTarget();
+        window.SaveSoon();
+        MotionClock.Add(this);
+    }
+
+    // Called by the clock once per frame while walking. Returns false when it stopped walking.
+    public bool Step(double seconds)
+    {
+        if (!running || settings.TargetX is not double tx || settings.TargetY is not double ty) return false;
+        IntPtr hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero || !Native.GetWindowRect(hwnd, out var rect)) return true;
+        int w = rect.Right - rect.Left, h = rect.Bottom - rect.Top;
+
+        // Start from where the window really is if something else moved it (drag, resize, DPI change).
+        if (!positionKnown || rect.Left != placedLeft || rect.Top != placedTop)
+        {
+            cx = rect.Left + w / 2.0;
+            cy = rect.Top + h / 2.0;
+            positionKnown = true;
+        }
+
+        double dx = tx - cx, dy = ty - cy;
+        double distance = Math.Sqrt(dx * dx + dy * dy); // Pythagoras: length of the straight path
+        double speedPx = settings.Speed * VisualTreeHelper.GetDpi(window).DpiScaleX;
+        double step = speedPx * seconds;
+
+        bool arrived = step >= distance;
+        if (arrived)
+        {
+            cx = tx;
+            cy = ty;
+        }
+        else
+        {
+            cx += dx / distance * step; // move along the line by `step`
+            cy += dy / distance * step;
+        }
+        placedLeft = (int)Math.Round(cx - w / 2.0);
+        placedTop = (int)Math.Round(cy - h / 2.0);
+        Native.SetWindowPos(hwnd, IntPtr.Zero, placedLeft, placedTop, 0, 0,
+            Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
+
+        if (!arrived) return true;
+        settings.TargetX = settings.TargetY = null;
+        window.SaveSoon();
+        if (PathMode && !AdvancePath()) StartWalk(); // a middle point of the path: keep going
+        else StartPause(NextPause());
+        return IsWalking;
+    }
+
+    // Moves on to the next path point. Returns true when the one just reached was an end.
+    bool AdvancePath()
+    {
+        int last = settings.Path!.Count - 1;
+        int i = Math.Clamp(settings.PathIndex, 0, last);
+        bool atEnd = settings.PathForward ? i == last : i == 0;
+        if (atEnd) settings.PathForward = !settings.PathForward; // turn around and backtrack
+        settings.PathIndex = Math.Clamp(settings.PathForward ? i + 1 : i - 1, 0, last);
+        return atEnd;
+    }
+
+    double NextPause()
+    {
+        if (settings.PauseMode == PauseMode.Fixed) return Math.Max(0, settings.PauseSeconds);
+        double min = Math.Max(0, Math.Min(settings.PauseMinSeconds, settings.PauseMaxSeconds));
+        double max = Math.Max(0, Math.Max(settings.PauseMinSeconds, settings.PauseMaxSeconds));
+        return min + Random.Shared.NextDouble() * (max - min);
+    }
+
+    bool PickTarget()
+    {
+        if (PathMode)
+        {
+            var point = settings.Path![Math.Clamp(settings.PathIndex, 0, settings.Path.Count - 1)];
+            settings.TargetX = point.X;
+            settings.TargetY = point.Y;
+            return true;
+        }
+
+        // A random spot where the whole window fits inside one monitor's work area (the screen
+        // without the taskbar). Bigger monitors are picked more often, so the spread looks even.
+        IntPtr hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero || !Native.GetWindowRect(hwnd, out var rect)) return false;
+        int w = rect.Right - rect.Left, h = rect.Bottom - rect.Top;
+
+        var areas = Native.WorkAreas();
+        if (areas.Count == 0) return false;
+        double total = 0;
+        foreach (var a in areas) total += (double)(a.Right - a.Left) * (a.Bottom - a.Top);
+        double pick = Random.Shared.NextDouble() * total;
+        var area = areas[^1];
+        foreach (var a in areas)
+        {
+            pick -= (double)(a.Right - a.Left) * (a.Bottom - a.Top);
+            if (pick <= 0) { area = a; break; }
+        }
+
+        // The window size on that monitor may differ (another scale), but close enough: a little
+        // overhang at the edge is better than never reaching it.
+        int spanX = Math.Max(0, area.Right - area.Left - w);
+        int spanY = Math.Max(0, area.Bottom - area.Top - h);
+        settings.TargetX = area.Left + Random.Shared.Next(spanX + 1) + w / 2.0;
+        settings.TargetY = area.Top + Random.Shared.Next(spanY + 1) + h / 2.0;
+        return true;
+    }
+
+    // Flips the overlay so its current facing matches the walking direction.
+    void FaceTowardsTarget()
+    {
+        if (settings.TargetX is not double tx) return;
+        IntPtr hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero || !Native.GetWindowRect(hwnd, out var rect)) return;
+        double dx = tx - (rect.Left + rect.Right) / 2.0;
+        if (Math.Abs(dx) < FacingDeadZone) return;
+        var wanted = dx < 0 ? FacingDirection.Left : FacingDirection.Right;
+        if (window.CurrentFacing != wanted) window.Flip();
+    }
+}
+
+// Drives all walking overlays from WPF's per-frame Rendering event, hooked up only while at
+// least one is walking (pausing ones use a timer), so nothing runs at 60 fps when all are still.
+static class MotionClock
+{
+    static readonly List<Wanderer> Walkers = new();
+    static TimeSpan last;
+    static bool hooked;
+
+    public static void Add(Wanderer w)
+    {
+        if (Walkers.Contains(w)) return;
+        Walkers.Add(w);
+        if (hooked) return;
+        hooked = true;
+        last = TimeSpan.Zero;
+        CompositionTarget.Rendering += OnRendering;
+    }
+
+    public static void Remove(Wanderer w)
+    {
+        Walkers.Remove(w);
+        if (Walkers.Count > 0 || !hooked) return;
+        hooked = false;
+        CompositionTarget.Rendering -= OnRendering;
+    }
+
+    static void OnRendering(object? sender, EventArgs e)
+    {
+        var now = ((RenderingEventArgs)e).RenderingTime;
+        if (now == last) return; // Rendering can fire more than once per frame
+        double seconds = last == TimeSpan.Zero ? 0 : Math.Min(0.1, (now - last).TotalSeconds);
+        last = now;
+        foreach (var w in Walkers.ToArray())
+            if (!w.Step(seconds)) Walkers.Remove(w);
+        if (Walkers.Count == 0 && hooked)
+        {
+            hooked = false;
+            CompositionTarget.Rendering -= OnRendering;
+        }
+    }
+}

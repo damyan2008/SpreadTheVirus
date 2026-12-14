@@ -207,6 +207,113 @@ sealed class OverlayManager
         AfterEdit(key);
     }
 
+    public void SetRotation(string key, double degrees)
+    {
+        if (windows.TryGetValue(key, out var window)) window.SetRotation(degrees);
+        else settings.Get(key).Rotation = OverlayWindow.NormalizeAngle(Math.Round(degrees, 1));
+        AfterEdit(key);
+    }
+
+    public void Flip(string key)
+    {
+        if (windows.TryGetValue(key, out var window)) window.Flip();
+        else
+        {
+            var entry = settings.Get(key);
+            entry.Flipped = !entry.Flipped;
+            entry.Rotation = OverlayWindow.NormalizeAngle(-entry.Rotation);
+        }
+        AfterEdit(key);
+    }
+
+    // Changes "Move randomly" settings; works whether the image is showing or hidden.
+    public void SetMovement(string key, Action<MovementSettings> change, bool restart = false)
+    {
+        var movement = settings.Get(key).Movement;
+        change(movement);
+        movement.Speed = Math.Clamp(Math.Round(movement.Speed), MovementSettings.MinSpeed, MovementSettings.MaxSpeed);
+        movement.PauseSeconds = Math.Clamp(movement.PauseSeconds, 0, MovementSettings.MaxPause);
+        movement.PauseMinSeconds = Math.Clamp(movement.PauseMinSeconds, 0, MovementSettings.MaxPause);
+        movement.PauseMaxSeconds = Math.Clamp(movement.PauseMaxSeconds, 0, MovementSettings.MaxPause);
+        if (windows.TryGetValue(key, out var window)) window.MovementChanged(restart);
+        else if (restart)
+        {
+            movement.TargetX = movement.TargetY = null;
+            movement.PauseRemaining = 0;
+        }
+        AfterEdit(key);
+    }
+
+    // Move randomly and Follow manual path exclude each other.
+    public void SetMoveRandomly(string key, bool on)
+    {
+        SetMovement(key, m =>
+        {
+            m.Enabled = on;
+            if (on) m.FollowPath = false;
+        }, restart: true);
+        Log(on ? $"Moving randomly: {key}" : $"Stopped moving: {key}");
+    }
+
+    public void SetFollowPath(string key, bool on)
+    {
+        if (on && settings.Get(key).Movement.Path is not { Count: >= 2 })
+        {
+            Log($"{key} has no path yet: use \"Set manual movement path\" first.");
+            return;
+        }
+        SetMovement(key, m =>
+        {
+            m.FollowPath = on;
+            if (on) m.Enabled = false;
+        }, restart: true);
+        Log(on ? $"Following its path: {key}" : $"Stopped following its path: {key}");
+    }
+
+    // Stops the overlay where it is and lets the user click a new path from there.
+    // The old path is replaced only when the new one is finished; Esc keeps it.
+    public void StartPathDrawing(string key)
+    {
+        if (!windows.TryGetValue(key, out var window))
+        {
+            Log($"Show {key} first: a path starts at its current position.");
+            return;
+        }
+        var movement = settings.Get(key).Movement;
+        bool wasRandom = movement.Enabled, wasFollowing = movement.FollowPath;
+        SetMovement(key, m => m.Enabled = m.FollowPath = false, restart: true);
+
+        PathEditor.Start(window, points =>
+        {
+            if (points == null)
+            {
+                Log($"Path drawing cancelled: {key}");
+                SetMovement(key, m =>
+                {
+                    m.Enabled = wasRandom;
+                    m.FollowPath = wasFollowing;
+                }, restart: true);
+                return;
+            }
+            SetMovement(key, m =>
+            {
+                m.Path = points;
+                m.PathIndex = 1;
+                m.PathForward = true;
+                m.FollowPath = true;
+                m.Enabled = false;
+            }, restart: true);
+            Log($"New path for {key}: {points.Count} points{(editMode ? " (it starts when edit mode is off)" : "")}.");
+        });
+    }
+
+    public void SetDefaultFacing(string key, FacingDirection direction)
+    {
+        if (windows.TryGetValue(key, out var window)) window.SetDefaultFacing(direction);
+        else settings.Get(key).DefaultFacing = direction;
+        AfterEdit(key);
+    }
+
     public void SetPosition(string key, double left, double top)
     {
         if (windows.TryGetValue(key, out var window)) window.MoveTo(left, top);
@@ -249,7 +356,7 @@ sealed class OverlayManager
         editMode = on;
         foreach (var window in windows.Values) window.SetEditMode(on);
         Log(on
-            ? "Edit mode ON: drag = move, wheel = resize, Ctrl+wheel = opacity, right-click = menu."
+            ? "Edit mode ON: drag = move, wheel = resize, Ctrl+wheel = opacity, Shift+wheel = rotate, right-click = menu."
             : "Edit mode OFF: overlays are click-through.");
         if (!on) SaveNow();
         StateChanged?.Invoke();

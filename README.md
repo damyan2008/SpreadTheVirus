@@ -35,9 +35,50 @@ The left side lists everything in `assets/`, including folders inside folders, w
 - **Drag** an image or folder onto a folder to move it. **Drop** files or folders from Explorer to copy them in.
 - **Right-click** an item for Rename, Delete (to the Recycle Bin) and Show in Explorer.
 
-The right side shows the settings of the selected image: opacity, width (with Original / 50% / 200% / 300%), screen position and sharp pixels. Changes apply to the overlay immediately. Moving an overlay in edit mode updates them, and clicking an overlay selects it in the list.
+The right side shows the settings of the selected image. Changes apply to the overlay immediately. Moving an overlay in edit mode updates them, and clicking an overlay selects it in the list.
+
+- **Opacity** and **width**, with Original / 50% / 200% / 300% buttons.
+- **Rotation:** a slider from -180° to 180°, plus 0°, ↺ 90°, ↻ 90° and 180° buttons.
+- **Facing:** see [Rotation, flipping and facing](#rotation-flipping-and-facing).
+- **Movement:** see [Movement](#movement).
+- **Screen position** and **sharp pixels**.
 
 The bar at the bottom shows the latest message; click it to open the full log.
+
+## Rotation, flipping and facing
+
+- **Rotation** turns the image around its center. The overlay window grows to fit the turned image. In edit mode only the image itself can be grabbed; the empty corners around it let clicks through.
+- **Flip** mirrors the image left to right. On a rotated image the tilt is mirrored too, as in a mirror.
+- **Default facing** (Left or Right, Left unless you change it) says which way the image faces in its file. Changing it doesn't move the image.
+- **Current facing** is the way it faces on screen: the default facing, or the opposite when it is flipped.
+
+## Movement
+
+Each image can move around the screen on its own, in one of two modes. Only one mode can be on at a time. Moving images turn (flip) to face the way they walk, using their default facing.
+
+- **Move randomly:** the image walks in a straight line to a random point on any monitor, pauses, then picks the next point. The whole image always fits on the screen, above the taskbar.
+- **Follow manual path:** the image walks along points you draw, from the first to the last, then back again, and repeats. It pauses only at both ends.
+
+Settings, per image:
+
+- **Speed:** 10–1000 pixels per second, measured at 100% screen scale.
+- **Pause:** either **Random**, a new random length between a minimum and a maximum each time (1–20 s by default), or **Fixed**, the same number of seconds every time.
+
+Movement stops in edit mode and starts again when you leave it. A hidden image doesn't move and keeps its position. After a restart, each image carries on with the walk or pause it was in.
+
+### Drawing a manual path
+
+Click **Set manual movement path** in the manager window, or right-click the image in edit mode and choose Movement → Set manual movement path. The image stops where it is, and that spot is the first point of the path. A dashed line follows the mouse from the last point.
+
+| Input                    | Effect                                                    |
+|--------------------------|-----------------------------------------------------------|
+| Click                    | Add a point                                               |
+| Hold Ctrl                | Keep the line exactly horizontal or vertical              |
+| Right-click or Enter     | Finish; the new path replaces the old one and the image starts following it |
+| Backspace                | Remove the last point                                     |
+| Esc                      | Cancel and keep the old path                              |
+
+While you draw, clicks don't reach the apps behind. The points and lines disappear when you finish. Only the points' coordinates are saved: they mark where the center of the image goes.
 
 ## Keybinds
 
@@ -48,7 +89,9 @@ The bar at the bottom shows the latest message; click it to open the full log.
 | Drag                    |          Move (edit mode)             |
 | Mouse wheel             |         Resize (edit mode)            |
 | Ctrl + mouse wheel      |        Opacity (edit mode)            |
-| Right-click             | Menu (edit mode): opacity, size, sharp pixels, hide, hide all, show hidden, open manager, quit |
+| Shift + mouse wheel     | Rotate in 5° steps (edit mode)        |
+| Ctrl + Shift + mouse wheel | Rotate in 1° steps (edit mode)     |
+| Right-click             | Menu (edit mode): opacity, size, rotation, flip, default facing, movement, sharp pixels, hide, hide all, show hidden, open manager, quit |
 | F2 / Del / Space        | Rename / delete / show-hide the selected item in the manager window |
 
 ## How playback works
@@ -81,6 +124,10 @@ Each of these came from measuring the running app:
 | Two huge GIFs shown at full size (streamed)                   | 163 MB |      ~55%      |
 
 The last row is a worst case: those test GIFs change every pixel on every frame. Real GIFs usually change only part of each frame, so they cost less.
+
+## Saved settings
+
+Everything is saved in `overlays.json` next to the app, per image: position, width, opacity, rotation, flip, default facing (plus the current facing, written for other tools to read), sharp pixels, hotkey, and the movement settings with the path points and the walk in progress. Positions of path points are in physical screen pixels.
 
 ## Tuning
 

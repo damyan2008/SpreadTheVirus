@@ -72,9 +72,16 @@ sealed class ManagerWindow : Window
 
     // Controls of the details panel (only those of the current kind are set).
     Image? previewImage;
-    TextBlock? titleText, infoText, stateText, opacityValue;
+    TextBlock? titleText, infoText, stateText, opacityValue, rotationValue, facingText;
+    ComboBox? defaultFacingBox;
+    CheckBox? moveCheck, followCheck;
+    Button? pathButton;
+    Slider? speedSlider;
+    TextBlock? speedValue, moveStateText;
+    RadioButton? randomPauseRadio, fixedPauseRadio;
+    TextBox? pauseMinBox, pauseMaxBox, pauseFixedBox;
     Button? showHideButton;
-    Slider? opacitySlider;
+    Slider? opacitySlider, rotationSlider;
     TextBox? widthBox, leftBox, topBox;
     CheckBox? sharpCheck;
     readonly List<Button> sizeButtons = new();
@@ -93,7 +100,7 @@ sealed class ManagerWindow : Window
         // --- Toolbar
         editToggle = new ToggleButton { Content = "Edit mode  (Ctrl+Alt+O)", Padding = new Thickness(10, 4, 10, 4) };
         editToggle.Click += (_, _) => manager.SetEditMode(editToggle.IsChecked == true);
-        editToggle.ToolTip = "Edit mode: drag overlays to move them, mouse wheel resizes, Ctrl+wheel changes opacity, right-click for a menu.";
+        editToggle.ToolTip = "Edit mode: drag overlays to move them, mouse wheel resizes, Ctrl+wheel changes opacity, Shift+wheel rotates, right-click for a menu.";
         var toolbar = new WrapPanel { Margin = new Thickness(8, 8, 8, 4) };
         toolbar.Children.Add(editToggle);
         toolbar.Children.Add(Gap());
@@ -525,9 +532,16 @@ sealed class ManagerWindow : Window
     {
         if (updating) return;
         previewImage = null;
-        titleText = infoText = stateText = opacityValue = null;
+        titleText = infoText = stateText = opacityValue = rotationValue = facingText = null;
+        defaultFacingBox = null;
+        moveCheck = followCheck = null;
+        pathButton = null;
+        speedSlider = null;
+        speedValue = moveStateText = null;
+        randomPauseRadio = fixedPauseRadio = null;
+        pauseMinBox = pauseMaxBox = pauseFixedBox = null;
         showHideButton = null;
-        opacitySlider = null;
+        opacitySlider = rotationSlider = null;
         widthBox = leftBox = topBox = null;
         sharpCheck = null;
         sizeButtons.Clear();
@@ -599,6 +613,127 @@ sealed class ManagerWindow : Window
             sizes.Children.Add(button);
         }
         panel.Children.Add(Columns(widthBox, sizes, stretchFirst: false));
+
+        panel.Children.Add(SectionHeader("Rotation"));
+        rotationSlider = new Slider
+        {
+            Minimum = -180,
+            Maximum = 180,
+            TickFrequency = 1,
+            IsSnapToTickEnabled = true,
+            SmallChange = 1,
+            LargeChange = 15,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        rotationSlider.ValueChanged += (_, e) =>
+        {
+            if (!updating) manager.SetRotation(key, e.NewValue);
+        };
+        rotationValue = new TextBlock { Width = 42, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+        panel.Children.Add(Columns(rotationSlider, rotationValue));
+        var angles = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+        angles.Children.Add(MakeButton("0°", () => manager.SetRotation(key, 0)));
+        angles.Children.Add(MakeButton("↺ 90°", () => manager.SetRotation(key, manager.EntryFor(key).Rotation - 90)));
+        angles.Children.Add(MakeButton("↻ 90°", () => manager.SetRotation(key, manager.EntryFor(key).Rotation + 90)));
+        angles.Children.Add(MakeButton("180°", () => manager.SetRotation(key, 180)));
+        panel.Children.Add(angles);
+
+        panel.Children.Add(SectionHeader("Facing"));
+        facingText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+        var flipButton = MakeButton("Flip ⇆", () => manager.Flip(key));
+        flipButton.ToolTip = "Mirror the image left-to-right";
+        var facingRow = new WrapPanel();
+        facingRow.Children.Add(facingText);
+        facingRow.Children.Add(flipButton);
+        panel.Children.Add(facingRow);
+        defaultFacingBox = new ComboBox
+        {
+            ItemsSource = new[] { FacingDirection.Left, FacingDirection.Right },
+            MinWidth = 80,
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "The way the image faces in its file",
+        };
+        defaultFacingBox.SelectionChanged += (_, _) =>
+        {
+            if (!updating && defaultFacingBox.SelectedItem is FacingDirection direction)
+                manager.SetDefaultFacing(key, direction);
+        };
+        var defaultRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
+        defaultRow.Children.Add(new TextBlock { Text = "Default facing:  ", VerticalAlignment = VerticalAlignment.Center });
+        defaultRow.Children.Add(defaultFacingBox);
+        panel.Children.Add(defaultRow);
+
+        panel.Children.Add(SectionHeader("Movement"));
+        moveCheck = new CheckBox { Content = "Move randomly", ToolTip = "Walks to random points on any monitor, pausing at each. Frozen while in edit mode." };
+        moveCheck.Click += (_, _) => manager.SetMoveRandomly(key, moveCheck.IsChecked == true);
+        panel.Children.Add(moveCheck);
+        followCheck = new CheckBox
+        {
+            Content = "Follow manual path",
+            Margin = new Thickness(0, 4, 0, 0),
+            ToolTip = "Walks the drawn points one by one, then back. Pauses only at both ends.",
+        };
+        followCheck.Click += (_, _) => manager.SetFollowPath(key, followCheck.IsChecked == true);
+        panel.Children.Add(followCheck);
+        pathButton = MakeButton("Set manual movement path", () => manager.StartPathDrawing(key));
+        pathButton.HorizontalAlignment = HorizontalAlignment.Left;
+        pathButton.Margin = new Thickness(0, 6, 0, 0);
+        pathButton.ToolTip = "Starts at the image's current position. Click to add points (hold Ctrl for a straight line), right-click or Enter to finish, " +
+            "Backspace to undo, Esc to cancel (keeps the old path).";
+        panel.Children.Add(pathButton);
+        moveStateText = new TextBlock { Foreground = Brushes.Gray, Margin = new Thickness(0, 2, 0, 4), TextWrapping = TextWrapping.Wrap };
+        panel.Children.Add(moveStateText);
+
+        speedSlider = new Slider
+        {
+            Minimum = 10,
+            Maximum = 1000,
+            TickFrequency = 5,
+            IsSnapToTickEnabled = true,
+            SmallChange = 5,
+            LargeChange = 50,
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Speed in screen pixels per second (at 100% scale)",
+        };
+        speedSlider.ValueChanged += (_, e) =>
+        {
+            if (!updating) manager.SetMovement(key, m => m.Speed = e.NewValue);
+        };
+        speedValue = new TextBlock { Width = 60, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+        var speedRow = Columns(speedSlider, speedValue);
+        var speedLabel = new TextBlock { Text = "Speed", Margin = new Thickness(0, 4, 0, 0) };
+        panel.Children.Add(speedLabel);
+        panel.Children.Add(speedRow);
+
+        panel.Children.Add(new TextBlock { Text = "Pause at each point", Margin = new Thickness(0, 6, 0, 2) });
+        randomPauseRadio = new RadioButton { Content = "Random, from ", GroupName = "pauseMode", VerticalAlignment = VerticalAlignment.Center };
+        randomPauseRadio.Checked += (_, _) =>
+        {
+            if (!updating) manager.SetMovement(key, m => m.PauseMode = PauseMode.Random);
+        };
+        pauseMinBox = NumberBox(value => manager.SetMovement(key, m => m.PauseMinSeconds = value));
+        pauseMaxBox = NumberBox(value => manager.SetMovement(key, m => m.PauseMaxSeconds = value));
+        pauseMinBox.Width = pauseMaxBox.Width = 50;
+        var randomRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
+        randomRow.Children.Add(randomPauseRadio);
+        randomRow.Children.Add(pauseMinBox);
+        randomRow.Children.Add(new TextBlock { Text = "  to  ", VerticalAlignment = VerticalAlignment.Center });
+        randomRow.Children.Add(pauseMaxBox);
+        randomRow.Children.Add(new TextBlock { Text = "  s (new each time)", VerticalAlignment = VerticalAlignment.Center });
+        panel.Children.Add(randomRow);
+
+        fixedPauseRadio = new RadioButton { Content = "Fixed ", GroupName = "pauseMode", VerticalAlignment = VerticalAlignment.Center };
+        fixedPauseRadio.Checked += (_, _) =>
+        {
+            if (!updating) manager.SetMovement(key, m => m.PauseMode = PauseMode.Fixed);
+        };
+        pauseFixedBox = NumberBox(value => manager.SetMovement(key, m => m.PauseSeconds = value));
+        pauseFixedBox.Width = 50;
+        var fixedRow = new StackPanel { Orientation = Orientation.Horizontal };
+        fixedRow.Children.Add(fixedPauseRadio);
+        fixedRow.Children.Add(pauseFixedBox);
+        fixedRow.Children.Add(new TextBlock { Text = "  s", VerticalAlignment = VerticalAlignment.Center });
+        panel.Children.Add(fixedRow);
 
         panel.Children.Add(SectionHeader("Position on screen (left, top)"));
         leftBox = NumberBox(value => manager.SetPosition(key, value, manager.EntryFor(key).Top ?? 0));
@@ -710,6 +845,33 @@ sealed class ManagerWindow : Window
 
         opacitySlider!.Value = Math.Round(entry.Opacity * 100);
         opacityValue!.Text = $"{entry.Opacity * 100:0}%";
+        rotationSlider!.Value = Math.Round(entry.Rotation);
+        rotationValue!.Text = $"{entry.Rotation:0.#}°";
+        facingText!.Text = $"Facing {entry.CurrentFacing.ToString().ToLowerInvariant()}" + (entry.Flipped ? " (flipped)" : "");
+        defaultFacingBox!.SelectedItem = entry.DefaultFacing;
+
+        var move = entry.Movement;
+        int pathPoints = move.Path?.Count ?? 0;
+        bool following = move.FollowPath && pathPoints >= 2;
+        moveCheck!.IsChecked = move.Enabled;
+        followCheck!.IsChecked = move.FollowPath;
+        followCheck.IsEnabled = pathPoints >= 2;
+        followCheck.Content = pathPoints >= 2 ? $"Follow manual path ({pathPoints} points)" : "Follow manual path (no path yet)";
+        pathButton!.IsEnabled = window != null;
+        moveStateText!.Text = !move.Enabled && !following ? (window == null ? "Show it to draw a path." : "Stays where you put it.")
+            : hidden ? "Hidden: not moving; it carries on when shown."
+            : manager.EditMode ? "Frozen while in edit mode."
+            : move.TargetX != null
+                ? following ? $"Walking to point {move.PathIndex + 1} of {pathPoints}{(move.PathForward ? "" : " (on the way back)")}."
+                            : $"Walking to {move.TargetX:0}, {move.TargetY:0}."
+            : $"Pausing ({move.PauseRemaining:0.#} s left).";
+        speedSlider!.Value = Math.Clamp(move.Speed, speedSlider.Minimum, speedSlider.Maximum);
+        speedValue!.Text = $"{move.Speed:0} px/s";
+        randomPauseRadio!.IsChecked = move.PauseMode == PauseMode.Random;
+        fixedPauseRadio!.IsChecked = move.PauseMode == PauseMode.Fixed;
+        SetBox(pauseMinBox!, move.PauseMinSeconds.ToString("0.##", CultureInfo.CurrentCulture));
+        SetBox(pauseMaxBox!, move.PauseMaxSeconds.ToString("0.##", CultureInfo.CurrentCulture));
+        SetBox(pauseFixedBox!, move.PauseSeconds.ToString("0.##", CultureInfo.CurrentCulture));
         SetBox(widthBox!, entry.Width?.ToString("0", CultureInfo.CurrentCulture) ?? "auto");
         SetBox(leftBox!, entry.Left?.ToString("0", CultureInfo.CurrentCulture) ?? "");
         SetBox(topBox!, entry.Top?.ToString("0", CultureInfo.CurrentCulture) ?? "");

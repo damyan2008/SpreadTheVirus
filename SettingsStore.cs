@@ -7,14 +7,66 @@ using System.Text.Json.Serialization;
 
 namespace OnScreenGifs;
 
+[JsonConverter(typeof(JsonStringEnumConverter<FacingDirection>))]
+enum FacingDirection { Left, Right }
+
+[JsonConverter(typeof(JsonStringEnumConverter<PauseMode>))]
+enum PauseMode { Random, Fixed }
+
+// A point of a manual movement path: where the overlay's center goes, in physical screen px.
+sealed class PathPoint
+{
+    public double X { get; set; }
+    public double Y { get; set; }
+}
+
+// "Move randomly" / "Follow manual path" settings and the walk in progress, so it carries on
+// after a restart. Only one of the two modes is on at a time.
+sealed class MovementSettings
+{
+    public const double MinSpeed = 5, MaxSpeed = 2000, MaxPause = 3600;
+
+    // Move randomly.
+    public bool Enabled { get; set; }
+    // Follow the manual path: point by point to the end, then back (pausing only at both ends).
+    public bool FollowPath { get; set; }
+    public List<PathPoint>? Path { get; set; }
+    public int PathIndex { get; set; } = 1;        // the point it is walking to
+    public bool PathForward { get; set; } = true;  // false while backtracking
+    // DIPs (screen pixels at 100% scale) per second.
+    public double Speed { get; set; } = 150;
+    public PauseMode PauseMode { get; set; } = PauseMode.Random;
+    public double PauseSeconds { get; set; } = 3;      // Fixed
+    public double PauseMinSeconds { get; set; } = 1;   // Random
+    public double PauseMaxSeconds { get; set; } = 20;  // Random
+    // The point it is walking to (where the overlay's center goes), in physical screen pixels;
+    // null while pausing.
+    public double? TargetX { get; set; }
+    public double? TargetY { get; set; }
+    // Seconds left of the current pause.
+    public double PauseRemaining { get; set; }
+}
+
 sealed class OverlayEntry
 {
     public double? Left { get; set; }
     public double? Top { get; set; }
     public double? Width { get; set; }
     public double Opacity { get; set; } = 1.0;
+    // Degrees clockwise, in [-180, 180).
+    public double Rotation { get; set; }
     public bool Hidden { get; set; }
     public bool Pixelated { get; set; }
+    // The way the image faces in its file; set by the user.
+    public FacingDirection DefaultFacing { get; set; } = FacingDirection.Left;
+    // Mirrored left-to-right on screen.
+    public bool Flipped { get; set; }
+    public MovementSettings Movement { get; set; } = new();
+    // Derived: the way the image faces on screen now. Saved for other tools to read; ignored on load.
+    public FacingDirection CurrentFacing => Flipped ? Opposite(DefaultFacing) : DefaultFacing;
+
+    public static FacingDirection Opposite(FacingDirection d) =>
+        d == FacingDirection.Left ? FacingDirection.Right : FacingDirection.Left;
     // Show/hide key combination; only used for images directly in the assets folder.
     public string? HotKey { get; set; }
 }
