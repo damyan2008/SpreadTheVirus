@@ -74,6 +74,45 @@ static class ImageLoader
             : LoadStatic(bytes, options);
     }
 
+    // A small preview (the first frame of a GIF) that fits in a maxPx × maxPx square, plus the
+    // image's real size.
+    public static (BitmapSource Image, int Width, int Height) LoadThumbnail(string path, int maxPx)
+    {
+        byte[] bytes = File.ReadAllBytes(path);
+        if (Path.GetExtension(path).Equals(".gif", StringComparison.OrdinalIgnoreCase))
+        {
+            var gif = GifFile.Parse(bytes);
+            var renderer = new GifRenderer(gif);
+            renderer.RenderNext();
+            var (w, h) = FitInside(gif.Width, gif.Height, maxPx);
+            uint[] pixels = w < gif.Width
+                ? new AreaScaler(gif.Width, gif.Height, w, h).Scale(renderer.Canvas)
+                : renderer.Canvas;
+            var thumb = BitmapSource.Create(w, h, 96, 96, PixelFormats.Pbgra32, null, pixels, w * 4);
+            thumb.Freeze();
+            return (thumb, gif.Width, gif.Height);
+        }
+
+        var header = BitmapFrame.Create(new MemoryStream(bytes), BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+        int nativeWidth = header.PixelWidth, nativeHeight = header.PixelHeight;
+        var (tw, th) = FitInside(nativeWidth, nativeHeight, maxPx);
+        var bmp = new BitmapImage();
+        bmp.BeginInit();
+        bmp.CacheOption = BitmapCacheOption.OnLoad;
+        bmp.StreamSource = new MemoryStream(bytes);
+        if (tw < nativeWidth) bmp.DecodePixelWidth = tw;
+        if (th < nativeHeight) bmp.DecodePixelHeight = th;
+        bmp.EndInit();
+        bmp.Freeze();
+        return (bmp, nativeWidth, nativeHeight);
+    }
+
+    static (int, int) FitInside(int width, int height, int maxPx)
+    {
+        double scale = Math.Min(1.0, (double)maxPx / Math.Max(width, height));
+        return (Math.Max(1, (int)Math.Round(width * scale)), Math.Max(1, (int)Math.Round(height * scale)));
+    }
+
     // Decode at full size unless the image is shown at less than half its size. Then shrink it
     // once with a high-quality filter (sharper than scaling every frame, and far less memory),
     // with 25% headroom so small resizes don't need a re-decode.

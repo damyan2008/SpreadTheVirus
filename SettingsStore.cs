@@ -1,9 +1,54 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace OnScreenGifs;
+
+[JsonConverter(typeof(JsonStringEnumConverter<FacingDirection>))]
+enum FacingDirection { Left, Right }
+
+[JsonConverter(typeof(JsonStringEnumConverter<PauseMode>))]
+enum PauseMode { Random, Fixed }
+
+// A point of a manual movement path: where the overlay's center goes, in physical screen px.
+sealed class PathPoint
+{
+    public double X { get; set; }
+    public double Y { get; set; }
+}
+
+// "Move randomly" / "Follow manual path" settings and the walk in progress, so it carries on
+// after a restart. Only one of the two modes is on at a time.
+sealed class MovementSettings
+{
+    public const double MinSpeed = 5, MaxSpeed = 2000, MaxPause = 3600;
+
+    // Move randomly.
+    public bool Enabled { get; set; }
+    // The monitors random walks may go to, by device name ("\\.\DISPLAY1"); null = all monitors.
+    // If none of them is connected, it uses all.
+    public List<string>? Monitors { get; set; }
+    // Follow the manual path: point by point to the end, then back (pausing only at both ends).
+    public bool FollowPath { get; set; }
+    public List<PathPoint>? Path { get; set; }
+    public int PathIndex { get; set; } = 1;        // the point it is walking to
+    public bool PathForward { get; set; } = true;  // false while backtracking
+    // DIPs (screen pixels at 100% scale) per second.
+    public double Speed { get; set; } = 150;
+    public PauseMode PauseMode { get; set; } = PauseMode.Random;
+    public double PauseSeconds { get; set; } = 3;      // Fixed
+    public double PauseMinSeconds { get; set; } = 1;   // Random
+    public double PauseMaxSeconds { get; set; } = 20;  // Random
+    // The point it is walking to (where the overlay's center goes), in physical screen pixels;
+    // null while pausing.
+    public double? TargetX { get; set; }
+    public double? TargetY { get; set; }
+    // Seconds left of the current pause.
+    public double PauseRemaining { get; set; }
+}
 
 sealed class OverlayEntry
 {
@@ -11,29 +56,106 @@ sealed class OverlayEntry
     public double? Top { get; set; }
     public double? Width { get; set; }
     public double Opacity { get; set; } = 1.0;
+    // Degrees clockwise, in [-180, 180).
+    public double Rotation { get; set; }
     public bool Hidden { get; set; }
     public bool Pixelated { get; set; }
+    // The way the image faces in its file; set by the user.
+    public FacingDirection DefaultFacing { get; set; } = FacingDirection.Left;
+    // Mirrored left-to-right on screen.
+    public bool Flipped { get; set; }
+    public MovementSettings Movement { get; set; } = new();
+    // Derived: the way the image faces on screen now. Saved for other tools to read; ignored on load.
+    public FacingDirection CurrentFacing => Flipped ? Opposite(DefaultFacing) : DefaultFacing;
+
+    public static FacingDirection Opposite(FacingDirection d) =>
+        d == FacingDirection.Left ? FacingDirection.Right : FacingDirection.Left;
+    // Show/hide key combination; only used for images directly in the assets folder.
+    public string? HotKey { get; set; }
 }
 
-// Saves each overlay's layout to overlays.json, keyed by file name.
+sealed class FolderEntry
+{
+    public string? HotKey { get; set; }
+}
+
+// Saves the layout to overlays.json. Keys are paths relative to the assets folder with "/"
+// between folders, e.g. "cats/funny.gif".
 sealed class SettingsStore
 {
-    static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    sealed class FileFormat
+    {
+        public Dictionary<string, OverlayEntry> Images { get; set; } = new();
+        public Dictionary<string, FolderEntry> Folders { get; set; } = new();
+        // Keep the overlays above fullscreen games (applies to all of them).
+        public bool FullscreenOverlay { get; set; }
+    }
 
     readonly string path;
-    Dictionary<string, OverlayEntry> entries = new(StringComparer.OrdinalIgnoreCase);
+    Dictionary<string, OverlayEntry> images = new(StringComparer.OrdinalIgnoreCase);
+    Dictionary<string, FolderEntry> folders = new(StringComparer.OrdinalIgnoreCase);
 
     public SettingsStore(string path) => this.path = path;
 
     public string FilePath => path;
 
-    public IEnumerable<KeyValuePair<string, OverlayEntry>> All => entries;
+    public bool FullscreenOverlay { get; set; }
 
-    public OverlayEntry Get(string fileName)
+    public OverlayEntry Get(string key)
     {
-        if (!entries.TryGetValue(fileName, out var entry))
-            entries[fileName] = entry = new OverlayEntry();
+        if (!images.TryGetValue(key, out var entry))
+            images[key] = entry = new OverlayEntry();
         return entry;
+    }
+
+    public FolderEntry GetFolder(string key)
+    {
+        if (!folders.TryGetValue(key, out var entry))
+            folders[key] = entry = new FolderEntry();
+        return entry;
+    }
+
+    public void Remove(string key, bool isFolder)
+    {
+        if (!isFolder)
+        {
+            images.Remove(key);
+            return;
+        }
+        string prefix = key + "/";
+        folders.Remove(key);
+        foreach (string k in images.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList())
+            images.Remove(k);
+        foreach (string k in folders.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList())
+            folders.Remove(k);
+    }
+
+    // Moves the settings along with a renamed or moved file or folder.
+    public void Rename(string oldKey, string newKey, bool isFolder)
+    {
+        if (!isFolder)
+        {
+            if (images.Remove(oldKey, out var entry)) images[newKey] = entry;
+            return;
+        }
+        if (folders.Remove(oldKey, out var folder)) folders[newKey] = folder;
+        string prefix = oldKey + "/";
+        foreach (var (k, v) in images.Where(kv => kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList())
+        {
+            images.Remove(k);
+            images[newKey + "/" + k[prefix.Length..]] = v;
+        }
+        foreach (var (k, v) in folders.Where(kv => kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList())
+        {
+            folders.Remove(k);
+            folders[newKey + "/" + k[prefix.Length..]] = v;
+        }
     }
 
     public void Load()
@@ -41,13 +163,26 @@ sealed class SettingsStore
         if (!File.Exists(path)) return;
         try
         {
-            var loaded = JsonSerializer.Deserialize<Dictionary<string, OverlayEntry>>(File.ReadAllText(path));
-            if (loaded != null)
-                entries = new Dictionary<string, OverlayEntry>(loaded, StringComparer.OrdinalIgnoreCase);
+            string json = File.ReadAllText(path);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty(nameof(FileFormat.Images), out _))
+            {
+                var loaded = JsonSerializer.Deserialize<FileFormat>(json);
+                if (loaded == null) return;
+                images = new(loaded.Images, StringComparer.OrdinalIgnoreCase);
+                folders = new(loaded.Folders, StringComparer.OrdinalIgnoreCase);
+                FullscreenOverlay = loaded.FullscreenOverlay;
+            }
+            else
+            {
+                // Older versions saved just { "file.gif": {...} }.
+                var loaded = JsonSerializer.Deserialize<Dictionary<string, OverlayEntry>>(json);
+                if (loaded != null) images = new(loaded, StringComparer.OrdinalIgnoreCase);
+            }
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"Could not read {path}: {ex.Message}. Starting with a fresh layout.");
+            OverlayManager.Log($"Could not read {path}: {ex.Message}. Starting with a fresh layout.");
         }
     }
 
@@ -55,13 +190,20 @@ sealed class SettingsStore
     {
         try
         {
+            var data = new FileFormat
+            {
+                FullscreenOverlay = FullscreenOverlay,
+                Images = images.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value),
+                Folders = folders.Where(kv => kv.Value.HotKey != null).OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(kv => kv.Key, kv => kv.Value),
+            };
             string tmp = path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(entries, JsonOptions));
+            File.WriteAllText(tmp, JsonSerializer.Serialize(data, JsonOptions));
             File.Move(tmp, path, overwrite: true);
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"Could not save {path}: {ex.Message}");
+            OverlayManager.Log($"Could not save {path}: {ex.Message}");
         }
     }
 }

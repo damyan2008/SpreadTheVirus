@@ -3,18 +3,22 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Threading;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
 
 namespace OnScreenGifs;
 
-// Keeps one OverlayWindow per visible image in the assets folder, watches the folder for
-// changes, owns the edit-mode hotkey, and saves the layout.
+// Keeps one OverlayWindow per visible image in the assets folder (and its subfolders), watches
+// the folder for changes, owns the hotkeys, and saves the layout.
+//
+// Images and folders are identified by a "key": their path relative to the assets folder with
+// "/" between folders, e.g. "cats/funny.gif". The assets folder itself is the key "".
 sealed class OverlayManager
 {
     const int MaxLoadAttempts = 8;
+    const int MaxLogLines = 300;
     // Hybrid GIF playback: a GIF whose frames fit these limits is fully pre-decoded (almost no
     // CPU during playback). Bigger GIFs are decoded one frame ahead in the background, which
     // uses little memory but some CPU. Raise these to trade memory for CPU, lower them for the reverse.
@@ -31,8 +35,37 @@ sealed class OverlayManager
     readonly DispatcherTimer saveTimer;
     readonly DispatcherTimer trimTimer;
     FileSystemWatcher? watcher;
-    GlobalHotKey? hotKey;
+    HotKeyHost? hotKeys;
+    readonly List<int> hotKeyIds = new();
+    readonly HashSet<string> failedHotKeys = new(StringComparer.OrdinalIgnoreCase);
+    bool hotKeysSuspended;
+    bool editHotKeyFailed;
     bool editMode;
+    List<string> files = new();
+    List<string> folders = new();
+
+    // --- Log -----------------------------------------------------------------
+
+    static readonly List<string> logLines = new();
+    public static event Action<string>? Logged;
+    public static IReadOnlyList<string> LogLines => logLines;
+
+    public static void Log(string message)
+    {
+        string line = $"{DateTime.Now:HH:mm:ss}  {message}";
+        Debug.WriteLine(line);
+        logLines.Add(line);
+        if (logLines.Count > MaxLogLines) logLines.RemoveAt(0);
+        Logged?.Invoke(line);
+    }
+
+    // --- Events for the manager window -------------------------------------
+
+    public event Action? TreeChanged;              // files or folders were added, removed or renamed
+    public event Action? StateChanged;             // shown/hidden, hotkeys or edit mode changed
+    public event Action<string>? OverlayChanged;   // an overlay was moved, resized, etc.
+    public event Action<string>? SelectRequested;  // an overlay was clicked in edit mode
+    public event Action? WindowRequested;          // "Open manager" in an overlay's menu
 
     public OverlayManager(string assetsDir)
     {
@@ -50,21 +83,39 @@ sealed class OverlayManager
         };
     }
 
+    public string AssetsDir => assetsDir;
+    public string LayoutFile => settings.FilePath;
+    public IReadOnlyList<string> Files => files;
+    public IReadOnlyList<string> Folders => folders;
+    public bool EditMode => editMode;
+    public bool EditHotKeyFailed => editHotKeyFailed;
+    public bool FullscreenOverlay => settings.FullscreenOverlay;
+
+    // Global: keep all overlays above fullscreen games. Off = plain always-on-top, as before.
+    public void SetFullscreenOverlay(bool on)
+    {
+        settings.FullscreenOverlay = on;
+        TopmostKeeper.SetEnabled(on);
+        Log(on
+            ? "Fullscreen overlay ON: overlays are kept above fullscreen games (borderless / most Win10-11 fullscreen; not true exclusive fullscreen)."
+            : "Fullscreen overlay OFF: normal always-on-top.");
+        SaveNow();
+        StateChanged?.Invoke();
+    }
+
     public void Start()
     {
         settings.Load();
+        Log($"Assets folder: {assetsDir}");
+        Log($"Layout file: {settings.FilePath}");
 
-        Console.WriteLine("OnScreenGifs");
-        Console.WriteLine($"  Assets folder: {assetsDir}");
-        Console.WriteLine($"  Layout file:   {settings.FilePath}");
-        Console.WriteLine();
-
+        hotKeys = new HotKeyHost();
         Rescan();
 
         watcher = new FileSystemWatcher(assetsDir)
         {
-            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
-            IncludeSubdirectories = false,
+            NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
+            IncludeSubdirectories = true,
         };
         FileSystemEventHandler changed = (_, _) => ScheduleRescan();
         watcher.Created += changed;
@@ -73,111 +124,549 @@ sealed class OverlayManager
         watcher.Renamed += (_, _) => ScheduleRescan();
         watcher.EnableRaisingEvents = true;
 
-        hotKey = new GlobalHotKey(GlobalHotKey.MOD_CONTROL | GlobalHotKey.MOD_ALT, 0x4F /* O */,
-            () => SetEditMode(!editMode));
-        if (!hotKey.IsRegistered)
-            Console.WriteLine("WARNING: Ctrl+Alt+O is already taken by another program. Use the 'edit' command instead.");
-
-        PrintHelp();
-        StartConsoleInput();
+        TopmostKeeper.SetEnabled(settings.FullscreenOverlay);
+        RegisterHotKeys();
+        if (editHotKeyFailed)
+            Log("WARNING: Ctrl+Alt+O is already taken by another program. Use the Edit mode button instead.");
     }
 
     public void Stop()
     {
         SaveNow();
-        hotKey?.Dispose();
+        TopmostKeeper.SetEnabled(false);
+        hotKeys?.Dispose();
         watcher?.Dispose();
     }
 
-    // --- Commands ------------------------------------------------------------
+    // --- Keys and paths ------------------------------------------------------
+
+    public string FullPath(string key) =>
+        key.Length == 0 ? assetsDir : Path.Combine(assetsDir, key.Replace('/', Path.DirectorySeparatorChar));
+
+    string KeyOf(string fullPath) => Path.GetRelativePath(assetsDir, fullPath).Replace(Path.DirectorySeparatorChar, '/');
+
+    public static string NameOf(string key) => key[(key.LastIndexOf('/') + 1)..];
+    public static string ParentOf(string key) => key.LastIndexOf('/') is var i and >= 0 ? key[..i] : "";
+    public static bool IsTopLevel(string key) => key.Length > 0 && !key.Contains('/');
+
+    static bool IsUnder(string key, string folderKey) =>
+        folderKey.Length == 0 || key.StartsWith(folderKey + "/", StringComparison.OrdinalIgnoreCase);
+
+    public IEnumerable<string> FilesUnder(string folderKey) => files.Where(f => IsUnder(f, folderKey));
+
+    // --- Show / hide ---------------------------------------------------------
+
+    public bool IsHidden(string key) => settings.Get(key).Hidden;
+    public bool IsShowing(string key) => windows.ContainsKey(key);
+    public OverlayWindow? WindowFor(string key) => windows.GetValueOrDefault(key);
+
+    public void SetHidden(IEnumerable<string> keys, bool hidden)
+    {
+        int count = 0;
+        foreach (string key in keys.ToList())
+        {
+            var entry = settings.Get(key);
+            if (entry.Hidden == hidden) continue;
+            entry.Hidden = hidden;
+            count++;
+            if (hidden && windows.Remove(key, out var window))
+            {
+                window.WriteTo(entry);
+                window.Close();
+            }
+        }
+        if (count == 0) return;
+        Log(hidden ? $"Hid {count} image(s)." : $"Showing {count} image(s).");
+        if (!hidden) Rescan();
+        StateChanged?.Invoke();
+        SaveNow();
+    }
+
+    public void Hide(string key) => SetHidden(new[] { key }, true);
+    public void HideAll() => SetHidden(files, true);
+    public void Show(string? key) => SetHidden(key == null ? files : new[] { key }, false);
+    public void ShowAll() => Show(null);
+
+    // A folder hides everything in it if any of it is showing; otherwise it shows everything.
+    public void Toggle(string key, bool isFolder)
+    {
+        var targets = isFolder ? FilesUnder(key).ToList() : new List<string> { key };
+        if (targets.Count == 0) return;
+        bool anyShown = targets.Any(k => !IsHidden(k));
+        SetHidden(targets, anyShown);
+    }
+
+    public IEnumerable<string> HiddenNames() => files.Where(IsHidden);
+
+    // --- Per-image settings --------------------------------------------------
+
+    // The saved settings, brought up to date with the overlay if it is showing.
+    public OverlayEntry EntryFor(string key)
+    {
+        var entry = settings.Get(key);
+        if (windows.TryGetValue(key, out var window)) window.WriteTo(entry);
+        return entry;
+    }
+
+    public void SetOpacity(string key, double opacity)
+    {
+        if (windows.TryGetValue(key, out var window)) window.SetImageOpacity(opacity);
+        else settings.Get(key).Opacity = Math.Clamp(Math.Round(opacity, 2), OverlayWindow.MinImageOpacity, 1);
+        AfterEdit(key);
+    }
+
+    public void SetWidth(string key, double width)
+    {
+        if (windows.TryGetValue(key, out var window)) window.ResizeTo(width);
+        else settings.Get(key).Width = Math.Clamp(Math.Round(width, 1), OverlayWindow.SmallestWidth, OverlayWindow.LargestWidth);
+        AfterEdit(key);
+    }
+
+    public void SetRotation(string key, double degrees)
+    {
+        if (windows.TryGetValue(key, out var window)) window.SetRotation(degrees);
+        else settings.Get(key).Rotation = OverlayWindow.NormalizeAngle(Math.Round(degrees, 1));
+        AfterEdit(key);
+    }
+
+    public void Flip(string key)
+    {
+        if (windows.TryGetValue(key, out var window)) window.Flip();
+        else
+        {
+            var entry = settings.Get(key);
+            entry.Flipped = !entry.Flipped;
+            entry.Rotation = OverlayWindow.NormalizeAngle(-entry.Rotation);
+        }
+        AfterEdit(key);
+    }
+
+    // Changes "Move randomly" settings; works whether the image is showing or hidden.
+    public void SetMovement(string key, Action<MovementSettings> change, bool restart = false)
+    {
+        var movement = settings.Get(key).Movement;
+        change(movement);
+        movement.Speed = Math.Clamp(Math.Round(movement.Speed), MovementSettings.MinSpeed, MovementSettings.MaxSpeed);
+        movement.PauseSeconds = Math.Clamp(movement.PauseSeconds, 0, MovementSettings.MaxPause);
+        movement.PauseMinSeconds = Math.Clamp(movement.PauseMinSeconds, 0, MovementSettings.MaxPause);
+        movement.PauseMaxSeconds = Math.Clamp(movement.PauseMaxSeconds, 0, MovementSettings.MaxPause);
+        if (windows.TryGetValue(key, out var window)) window.MovementChanged(restart);
+        else if (restart)
+        {
+            movement.TargetX = movement.TargetY = null;
+            movement.PauseRemaining = 0;
+        }
+        AfterEdit(key);
+    }
+
+    // Move randomly and Follow manual path exclude each other.
+    public void SetMoveRandomly(string key, bool on)
+    {
+        SetMovement(key, m =>
+        {
+            m.Enabled = on;
+            if (on) m.FollowPath = false;
+        }, restart: true);
+        Log(on ? $"Moving randomly: {key}" : $"Stopped moving: {key}");
+    }
+
+    // Which monitors random walks go to: null or empty = all. A walk in progress starts over,
+    // so it doesn't finish its way to a monitor that was just taken off.
+    public void SetRandomMonitors(string key, List<string>? devices)
+    {
+        var chosen = devices is { Count: > 0 } ? new List<string>(devices) : null;
+        bool random = settings.Get(key).Movement.Enabled;
+        SetMovement(key, m => m.Monitors = chosen, restart: random);
+        Log(chosen == null ? $"{key} walks on all monitors."
+            : $"{key} walks on {string.Join(", ", chosen.Select(d => d.Replace(@"\\.\", "")))}.");
+    }
+
+    public void SetFollowPath(string key, bool on)
+    {
+        if (on && settings.Get(key).Movement.Path is not { Count: >= 2 })
+        {
+            Log($"{key} has no path yet: use \"Set manual movement path\" first.");
+            return;
+        }
+        SetMovement(key, m =>
+        {
+            m.FollowPath = on;
+            if (on) m.Enabled = false;
+        }, restart: true);
+        Log(on ? $"Following its path: {key}" : $"Stopped following its path: {key}");
+    }
+
+    // Stops the overlay where it is and lets the user click a new path from there.
+    // The old path is replaced only when the new one is finished; Esc keeps it.
+    public void StartPathDrawing(string key)
+    {
+        if (!windows.TryGetValue(key, out var window))
+        {
+            Log($"Show {key} first: a path starts at its current position.");
+            return;
+        }
+        var movement = settings.Get(key).Movement;
+        bool wasRandom = movement.Enabled, wasFollowing = movement.FollowPath;
+        SetMovement(key, m => m.Enabled = m.FollowPath = false, restart: true);
+
+        PathEditor.Start(window, points =>
+        {
+            if (points == null)
+            {
+                Log($"Path drawing cancelled: {key}");
+                SetMovement(key, m =>
+                {
+                    m.Enabled = wasRandom;
+                    m.FollowPath = wasFollowing;
+                }, restart: true);
+                return;
+            }
+            SetMovement(key, m =>
+            {
+                m.Path = points;
+                m.PathIndex = 1;
+                m.PathForward = true;
+                m.FollowPath = true;
+                m.Enabled = false;
+            }, restart: true);
+            Log($"New path for {key}: {points.Count} points{(editMode ? " (it starts when edit mode is off)" : "")}.");
+        });
+    }
+
+    public void SetDefaultFacing(string key, FacingDirection direction)
+    {
+        if (windows.TryGetValue(key, out var window)) window.SetDefaultFacing(direction);
+        else settings.Get(key).DefaultFacing = direction;
+        AfterEdit(key);
+    }
+
+    public void SetPosition(string key, double left, double top)
+    {
+        if (windows.TryGetValue(key, out var window)) window.MoveTo(left, top);
+        else
+        {
+            var entry = settings.Get(key);
+            entry.Left = Math.Round(left, 1);
+            entry.Top = Math.Round(top, 1);
+        }
+        AfterEdit(key);
+    }
+
+    public void SetPixelated(string key, bool on)
+    {
+        if (windows.TryGetValue(key, out var window)) window.SetPixelated(on);
+        else settings.Get(key).Pixelated = on;
+        AfterEdit(key);
+    }
+
+    // Width that shows one image pixel per screen pixel.
+    public double OriginalWidth(string key, int nativeWidth) =>
+        windows.TryGetValue(key, out var window) ? window.OriginalWidth : nativeWidth / SystemDpiScale;
+
+    void AfterEdit(string key)
+    {
+        SaveSoon();
+        OverlayChanged?.Invoke(key);
+    }
+
+    // Called by overlays.
+    public void NotifyOverlayChanged(OverlayWindow window) => OverlayChanged?.Invoke(window.Key);
+    public void RequestSelect(string key) => SelectRequested?.Invoke(key);
+    public void RequestWindow() => WindowRequested?.Invoke();
+
+    // --- Edit mode -----------------------------------------------------------
 
     public void SetEditMode(bool on)
     {
+        if (editMode == on) return;
         editMode = on;
         foreach (var window in windows.Values) window.SetEditMode(on);
-        Console.WriteLine(on
-            ? "Edit mode ON: drag = move, wheel = resize, Ctrl+wheel = opacity, right-click = menu."
+        Log(on
+            ? "Edit mode ON: drag = move, wheel = resize, Ctrl+wheel = opacity, Shift+wheel = rotate, right-click = menu."
             : "Edit mode OFF: overlays are click-through.");
         if (!on) SaveNow();
+        StateChanged?.Invoke();
     }
 
-    public void Hide(string fileName)
+    // --- Hotkeys -------------------------------------------------------------
+
+    public string? HotKeyOf(string key, bool isFolder) =>
+        isFolder ? settings.GetFolder(key).HotKey : settings.Get(key).HotKey;
+
+    public bool HotKeyFailed(string key, bool isFolder) => failedHotKeys.Contains((isFolder ? "d:" : "f:") + key);
+
+    // Returns an error message, or null when the combination was saved.
+    public string? SetHotKey(string key, bool isFolder, HotKeyCombo? combo)
     {
-        settings.Get(fileName).Hidden = true;
-        if (windows.Remove(fileName, out var window))
+        if (combo is { } c)
         {
-            window.WriteTo(settings.Get(fileName));
-            window.Close();
+            if (!c.IsAllowed)
+                return "Use Ctrl, Alt or Win with the key (or an F-key on its own), so normal typing still works.";
+            if (c == HotKeyCombo.EditMode)
+                return $"{c} already toggles edit mode.";
+            foreach (var (otherKey, otherIsFolder, otherCombo) in AssignedHotKeys())
+                if (otherCombo == c && !(otherKey.Equals(key, StringComparison.OrdinalIgnoreCase) && otherIsFolder == isFolder))
+                    return $"{c} is already used by \"{otherKey}\".";
         }
-        Console.WriteLine($"Hidden: {fileName}");
+
+        string? text = combo?.ToString();
+        if (isFolder) settings.GetFolder(key).HotKey = text;
+        else settings.Get(key).HotKey = text;
+        Log(text == null ? $"Removed the key for {key}." : $"{text} now shows/hides {key}.");
+        RegisterHotKeys();
         SaveNow();
+        return null;
     }
 
-    // Hides every image in the folder, including any still loading.
-    public void HideAll()
+    // Only images and folders directly in the assets folder have key combinations.
+    IEnumerable<(string Key, bool IsFolder, HotKeyCombo Combo)> AssignedHotKeys()
     {
-        foreach (string path in Directory.EnumerateFiles(assetsDir).Where(ImageLoader.IsSupported))
-            settings.Get(Path.GetFileName(path)).Hidden = true;
-        foreach (var (name, window) in windows)
+        foreach (string folder in folders.Where(IsTopLevel))
+            if (HotKeyCombo.Parse(settings.GetFolder(folder).HotKey) is { } combo)
+                yield return (folder, true, combo);
+        foreach (string file in files.Where(IsTopLevel))
+            if (HotKeyCombo.Parse(settings.Get(file).HotKey) is { } combo)
+                yield return (file, false, combo);
+    }
+
+    // While a key field in the manager window is waiting for a combination, the hotkeys are
+    // switched off so pressing one records it instead of triggering it.
+    public void SuspendHotKeys(bool suspend)
+    {
+        if (hotKeysSuspended == suspend) return;
+        hotKeysSuspended = suspend;
+        RegisterHotKeys();
+    }
+
+    void RegisterHotKeys()
+    {
+        if (hotKeys == null) return;
+        foreach (int id in hotKeyIds) hotKeys.Unregister(id);
+        hotKeyIds.Clear();
+        failedHotKeys.Clear();
+        if (hotKeysSuspended)
         {
-            window.WriteTo(settings.Get(name));
-            window.Close();
+            StateChanged?.Invoke();
+            return;
         }
-        windows.Clear();
-        Console.WriteLine("Hid all images. Type 'show all' here to bring them back.");
-        SaveNow();
+
+        int editId = hotKeys.Register(HotKeyCombo.EditMode, () => SetEditMode(!editMode));
+        editHotKeyFailed = editId == 0;
+        if (editId != 0) hotKeyIds.Add(editId);
+
+        foreach (var (key, isFolder, combo) in AssignedHotKeys())
+        {
+            int id = hotKeys.Register(combo, () => Toggle(key, isFolder));
+            if (id != 0) hotKeyIds.Add(id);
+            else failedHotKeys.Add((isFolder ? "d:" : "f:") + key);
+        }
+        StateChanged?.Invoke();
     }
 
-    // name == null shows every removed image.
-    public void Show(string? fileName)
-    {
-        foreach (var (name, entry) in settings.All)
-            if (fileName == null || name.Equals(fileName, StringComparison.OrdinalIgnoreCase))
-                entry.Hidden = false;
-        Rescan();
-    }
+    // --- Files and folders ---------------------------------------------------
 
-    public IEnumerable<string> HiddenNames() =>
-        settings.All
-            .Where(kv => kv.Value.Hidden && File.Exists(Path.Combine(assetsDir, kv.Key)))
-            .Select(kv => kv.Key)
-            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase);
-
-    public void AddFromDialog(Window owner)
+    public void AddFromDialog(Window owner, string folderKey = "")
     {
         var dialog = new Microsoft.Win32.OpenFileDialog
         {
-            Title = "Add images to the overlay",
+            Title = "Add images",
             Filter = ImageLoader.DialogFilter,
             Multiselect = true,
         };
-        if (dialog.ShowDialog(owner) != true) return;
+        if (dialog.ShowDialog(owner) == true) AddFiles(dialog.FileNames, folderKey);
+    }
 
-        foreach (string source in dialog.FileNames)
+    // Copies images (and folders of images) into a folder of the assets folder.
+    public void AddFiles(IEnumerable<string> sources, string folderKey)
+    {
+        string targetDir = FullPath(folderKey);
+        foreach (string source in sources)
         {
-            string name = Path.GetFileName(source);
-            bool alreadyInAssets = string.Equals(Path.GetFullPath(Path.GetDirectoryName(source)!),
-                Path.GetFullPath(assetsDir), StringComparison.OrdinalIgnoreCase);
-            if (!alreadyInAssets)
+            try
             {
-                string target = UniquePath(name);
-                name = Path.GetFileName(target);
-                try { File.Copy(source, target); }
-                catch (Exception ex) { Console.WriteLine($"Could not copy {source}: {ex.Message}"); continue; }
+                if (Directory.Exists(source)) CopyFolder(source, targetDir);
+                else if (ImageLoader.IsSupported(source)) CopyImage(source, targetDir);
             }
-            settings.Get(name).Hidden = false;
-            Console.WriteLine($"Added: {name}");
+            catch (Exception ex)
+            {
+                Log($"Could not add {source}: {ex.Message}");
+            }
         }
         Rescan();
     }
 
-    public void OpenAssetsFolder() => Process.Start("explorer.exe", assetsDir);
+    void CopyImage(string source, string targetDir)
+    {
+        string sourceFull = Path.GetFullPath(source);
+        if (string.Equals(Path.GetDirectoryName(sourceFull), Path.GetFullPath(targetDir), StringComparison.OrdinalIgnoreCase))
+        {
+            settings.Get(KeyOf(sourceFull)).Hidden = false; // already there
+            return;
+        }
+        string target = UniquePath(targetDir, Path.GetFileName(source), isFolder: false);
+        File.Copy(source, target);
+        settings.Get(KeyOf(target)).Hidden = false;
+        Log($"Added: {KeyOf(target)}");
+    }
+
+    void CopyFolder(string source, string targetDir)
+    {
+        string sourceFull = Path.GetFullPath(source).TrimEnd(Path.DirectorySeparatorChar);
+        if (IsInside(Path.GetFullPath(targetDir), sourceFull))
+        {
+            Log($"Can't copy {source} into itself.");
+            return;
+        }
+        string target = UniquePath(targetDir, Path.GetFileName(sourceFull), isFolder: true);
+        Directory.CreateDirectory(target);
+        foreach (string file in Directory.EnumerateFiles(source).Where(ImageLoader.IsSupported))
+            CopyImage(file, target);
+        foreach (string dir in Directory.EnumerateDirectories(source))
+            CopyFolder(dir, target);
+    }
+
+    public string? CreateFolder(string parentKey, string name)
+    {
+        if (ValidateName(name) is { } error) return error;
+        string path = Path.Combine(FullPath(parentKey), name.Trim());
+        if (Directory.Exists(path) || File.Exists(path)) return $"\"{name}\" already exists.";
+        try { Directory.CreateDirectory(path); }
+        catch (Exception ex) { return ex.Message; }
+        Log($"Created folder: {KeyOf(path)}");
+        Rescan();
+        return null;
+    }
+
+    public string? Rename(string key, bool isFolder, string newName)
+    {
+        newName = newName.Trim();
+        if (ValidateName(newName) is { } error) return error;
+        if (!isFolder && !ImageLoader.IsSupported(newName)) newName += Path.GetExtension(key);
+        string parent = ParentOf(key);
+        return MoveItem(key, isFolder, parent.Length == 0 ? newName : parent + "/" + newName);
+    }
+
+    // Moves a file or folder into another folder ("" = the assets folder itself).
+    public string? MoveInto(string key, bool isFolder, string folderKey)
+    {
+        if (ParentOf(key).Equals(folderKey, StringComparison.OrdinalIgnoreCase)) return null;
+        if (isFolder && (folderKey.Equals(key, StringComparison.OrdinalIgnoreCase) || IsUnder(folderKey, key)))
+            return "A folder can't be moved into itself.";
+        string name = NameOf(key);
+        return MoveItem(key, isFolder, folderKey.Length == 0 ? name : folderKey + "/" + name);
+    }
+
+    string? MoveItem(string oldKey, bool isFolder, string newKey)
+    {
+        string from = FullPath(oldKey), to = FullPath(newKey);
+        bool caseOnly = string.Equals(from, to, StringComparison.OrdinalIgnoreCase);
+        if (from == to) return null;
+        if (!caseOnly && (File.Exists(to) || Directory.Exists(to))) return $"\"{newKey}\" already exists.";
+
+        // Close the affected overlays; they reopen under the new name with the same settings.
+        var affected = isFolder ? FilesUnder(oldKey).ToList() : new List<string> { oldKey };
+        foreach (string key in affected)
+            if (windows.Remove(key, out var window))
+            {
+                window.WriteTo(settings.Get(key));
+                window.Close();
+            }
+
+        try
+        {
+            if (isFolder)
+            {
+                if (caseOnly)
+                {
+                    // Windows ignores case, so go through a temporary name.
+                    string temp = from + ".renaming";
+                    Directory.Move(from, temp);
+                    Directory.Move(temp, to);
+                }
+                else Directory.Move(from, to);
+            }
+            else File.Move(from, to);
+        }
+        catch (Exception ex)
+        {
+            Rescan();
+            return ex.Message;
+        }
+
+        settings.Rename(oldKey, newKey, isFolder);
+        Log($"Moved {oldKey} to {newKey}");
+        Rescan();
+        RegisterHotKeys();
+        SaveNow();
+        return null;
+    }
+
+    // Sends a file or folder to the Recycle Bin.
+    public string? Delete(string key, bool isFolder)
+    {
+        foreach (string file in isFolder ? FilesUnder(key).ToList() : new List<string> { key })
+            if (windows.Remove(file, out var window)) window.Close();
+
+        string path = FullPath(key);
+        var op = new SHFILEOPSTRUCT
+        {
+            wFunc = FO_DELETE,
+            pFrom = path + "\0\0",
+            fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        };
+        int result = SHFileOperation(ref op);
+        if (result != 0 || op.fAnyOperationsAborted)
+        {
+            Rescan();
+            return $"Could not delete {key} (error {result}). Another program may have it open.";
+        }
+        settings.Remove(key, isFolder);
+        Log($"Moved to the Recycle Bin: {key}");
+        Rescan();
+        RegisterHotKeys();
+        SaveNow();
+        return null;
+    }
+
+    public void OpenInExplorer(string key)
+    {
+        string path = FullPath(key);
+        if (Directory.Exists(path)) Process.Start("explorer.exe", $"\"{path}\"");
+        else Process.Start("explorer.exe", $"/select,\"{path}\"");
+    }
+
+    public void OpenAssetsFolder() => OpenInExplorer("");
 
     public void Quit()
     {
         SaveNow();
         Application.Current.Shutdown();
     }
+
+    static string? ValidateName(string name)
+    {
+        name = name.Trim();
+        if (name.Length == 0) return "The name can't be empty.";
+        if (name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return "The name can't contain any of these: \\ / : * ? \" < > |";
+        return null;
+    }
+
+    static bool IsInside(string path, string folder) =>
+        path.Equals(folder, StringComparison.OrdinalIgnoreCase)
+        || path.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+    static string UniquePath(string dir, string name, bool isFolder)
+    {
+        string path = Path.Combine(dir, name);
+        string stem = isFolder ? name : Path.GetFileNameWithoutExtension(name);
+        string ext = isFolder ? "" : Path.GetExtension(name);
+        for (int i = 2; File.Exists(path) || Directory.Exists(path); i++)
+            path = Path.Combine(dir, $"{stem} ({i}){ext}");
+        return path;
+    }
+
+    // --- Saving --------------------------------------------------------------
 
     public void SaveSoon()
     {
@@ -188,7 +677,7 @@ sealed class OverlayManager
     void SaveNow()
     {
         saveTimer.Stop();
-        foreach (var (name, window) in windows) window.WriteTo(settings.Get(name));
+        foreach (var (key, window) in windows) window.WriteTo(settings.Get(key));
         settings.Save();
     }
 
@@ -204,37 +693,47 @@ sealed class OverlayManager
     void Rescan()
     {
         rescanTimer.Stop();
-        var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool retry = false;
 
-        IEnumerable<string> files;
+        List<string> newFiles, newFolders;
         try
         {
-            files = Directory.EnumerateFiles(assetsDir)
-                .Where(ImageLoader.IsSupported)
-                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.Hidden | FileAttributes.System,
+            };
+            newFolders = Directory.EnumerateDirectories(assetsDir, "*", options).Select(KeyOf)
+                .OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList();
+            newFiles = Directory.EnumerateFiles(assetsDir, "*", options).Where(ImageLoader.IsSupported).Select(KeyOf)
+                .OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList();
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"Cannot read {assetsDir}: {ex.Message}");
+            Log($"Cannot read {assetsDir}: {ex.Message}");
             return;
         }
 
-        foreach (string path in files)
+        bool treeChanged = !newFiles.SequenceEqual(files, StringComparer.Ordinal)
+            || !newFolders.SequenceEqual(folders, StringComparer.Ordinal);
+        files = newFiles;
+        folders = newFolders;
+        var present = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
+
+        foreach (string key in files)
         {
-            string name = Path.GetFileName(path);
-            present.Add(name);
-            var entry = settings.Get(name);
+            var entry = settings.Get(key);
             if (entry.Hidden) continue;
+            string path = FullPath(key);
 
             DateTime stamp;
             try { stamp = File.GetLastWriteTimeUtc(path); }
             catch { retry = true; continue; }
 
-            windows.TryGetValue(name, out var existing);
+            windows.TryGetValue(key, out var existing);
             if (existing != null && existing.Stamp == stamp) continue;
-            if (loading.Contains(name)) continue;
+            if (loading.Contains(key)) continue;
 
             if (existing == null && (entry.Left == null || entry.Top == null))
             {
@@ -243,32 +742,37 @@ sealed class OverlayManager
                 entry.Left = 80 + 40 * slot;
                 entry.Top = 80 + 40 * slot;
             }
-            StartLoad(name, path, stamp, existing);
+            StartLoad(key, path, stamp, existing);
         }
 
-        foreach (string name in windows.Keys.Where(n => !present.Contains(n) || settings.Get(n).Hidden).ToList())
+        foreach (string key in windows.Keys.Where(k => !present.Contains(k) || settings.Get(k).Hidden).ToList())
         {
-            windows[name].Close();
-            windows.Remove(name);
-            if (!present.Contains(name)) Console.WriteLine($"File gone, closed: {name}");
+            windows[key].Close();
+            windows.Remove(key);
+            if (!present.Contains(key)) Log($"File gone, closed: {key}");
         }
 
         if (retry) rescanTimer.Start();
+        if (treeChanged)
+        {
+            TreeChanged?.Invoke();
+            RegisterHotKeys(); // top-level items may have appeared or gone
+        }
         SaveSoon();
     }
 
     // Decodes on a background thread so big GIFs never freeze the other overlays,
     // then shows the result on the UI thread.
-    void StartLoad(string name, string path, DateTime stamp, OverlayWindow? existing, bool redecode = false)
+    void StartLoad(string key, string path, DateTime stamp, OverlayWindow? existing, bool redecode = false)
     {
-        var entry = settings.Get(name);
+        var entry = settings.Get(key);
         var options = OptionsFor(entry, existing);
-        loading.Add(name);
+        loading.Add(key);
         reservedBytes += options.CacheBudgetBytes;
 
         Task.Run(() => ImageLoader.Load(path, options)).ContinueWith(task =>
         {
-            loading.Remove(name);
+            loading.Remove(key);
             reservedBytes -= options.CacheBudgetBytes;
 
             if (task.Exception is { } error)
@@ -276,20 +780,20 @@ sealed class OverlayManager
                 string message = error.GetBaseException().Message;
                 if (redecode)
                 {
-                    Console.WriteLine($"Could not re-decode {name}: {message}");
+                    Log($"Could not re-decode {key}: {message}");
                     return;
                 }
                 // Often the file is still being copied; try again a few times.
-                int attempts = failedLoads.GetValueOrDefault(name) + 1;
-                failedLoads[name] = attempts;
+                int attempts = failedLoads.GetValueOrDefault(key) + 1;
+                failedLoads[key] = attempts;
                 if (attempts < MaxLoadAttempts) ScheduleRescan();
-                else Console.WriteLine($"Could not load {name}: {message}");
+                else Log($"Could not load {key}: {message}");
                 return;
             }
 
-            failedLoads.Remove(name);
+            failedLoads.Remove(key);
             var data = task.Result;
-            windows.TryGetValue(name, out var window);
+            windows.TryGetValue(key, out var window);
 
             // Things may have changed while it was loading.
             if (entry.Hidden || !File.Exists(path) || (existing != null && window != existing))
@@ -302,17 +806,18 @@ sealed class OverlayManager
             if (window != null)
             {
                 window.Reload(data, stamp);
-                Console.WriteLine(redecode
-                    ? $"Re-decoded for new size: {name} ({data.Describe()})"
-                    : $"Reloaded: {name} ({data.Describe()})");
+                Log(redecode
+                    ? $"Re-decoded for new size: {key} ({data.Describe()})"
+                    : $"Reloaded: {key} ({data.Describe()})");
             }
             else
             {
-                window = new OverlayWindow(this, path, data, stamp, entry, editMode);
-                windows[name] = window;
+                window = new OverlayWindow(this, key, path, data, stamp, entry, editMode);
+                windows[key] = window;
                 window.Show();
-                Console.WriteLine($"Showing: {name} ({data.Describe()})");
+                Log($"Showing: {key} ({data.Describe()})");
             }
+            OverlayChanged?.Invoke(key);
 
             try
             {
@@ -326,7 +831,7 @@ sealed class OverlayManager
 
     // Loading big GIFs leaves large temporary buffers behind (decode canvases, scaler scratch,
     // replaced frame sets). Once loading settles, return that memory to Windows in one go.
-    void TrimMemorySoon()
+    public void TrimMemorySoon()
     {
         trimTimer.Stop();
         trimTimer.Start();
@@ -342,10 +847,10 @@ sealed class OverlayManager
     // at a different resolution.
     public void Redecode(OverlayWindow window)
     {
-        if (!windows.TryGetValue(window.FileName, out var current) || current != window) return;
-        if (loading.Contains(window.FileName)) return;
-        window.WriteTo(settings.Get(window.FileName));
-        StartLoad(window.FileName, window.FilePath, window.Stamp, window, redecode: true);
+        if (!windows.TryGetValue(window.Key, out var current) || current != window) return;
+        if (loading.Contains(window.Key)) return;
+        window.WriteTo(settings.Get(window.Key));
+        StartLoad(window.Key, window.FilePath, window.Stamp, window, redecode: true);
     }
 
     LoadOptions OptionsFor(OverlayEntry entry, OverlayWindow? self)
@@ -362,85 +867,27 @@ sealed class OverlayManager
 
     static double SystemDpiScale => GetDpiForSystem() / 96.0;
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    [DllImport("user32.dll")]
     static extern uint GetDpiForSystem();
 
-    string UniquePath(string fileName)
+    // --- Recycle Bin ---------------------------------------------------------
+
+    const uint FO_DELETE = 3;
+    const ushort FOF_SILENT = 0x4, FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_NOERRORUI = 0x400;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct SHFILEOPSTRUCT
     {
-        string path = Path.Combine(assetsDir, fileName);
-        string stem = Path.GetFileNameWithoutExtension(fileName), ext = Path.GetExtension(fileName);
-        for (int i = 2; File.Exists(path); i++)
-            path = Path.Combine(assetsDir, $"{stem} ({i}){ext}");
-        return path;
+        public IntPtr hwnd;
+        public uint wFunc;
+        public string pFrom;
+        public string? pTo;
+        public ushort fFlags;
+        public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        public string? lpszProgressTitle;
     }
 
-    // --- Console -------------------------------------------------------------
-
-    static void PrintHelp()
-    {
-        Console.WriteLine("Ctrl+Alt+O toggles edit mode. Console commands:");
-        Console.WriteLine("  edit            toggle edit mode");
-        Console.WriteLine("  list            list images and whether they are shown");
-        Console.WriteLine("  show <name|all> bring back hidden images");
-        Console.WriteLine("  hide <name|all> hide images");
-        Console.WriteLine("  quit            save and exit (Ctrl+C works too)");
-        Console.WriteLine();
-    }
-
-    void StartConsoleInput()
-    {
-        var dispatcher = Application.Current.Dispatcher;
-        Console.CancelKeyPress += (_, e) =>
-        {
-            e.Cancel = true;
-            dispatcher.BeginInvoke(Quit);
-        };
-
-        var thread = new Thread(() =>
-        {
-            string? line;
-            while ((line = Console.ReadLine()) != null)
-            {
-                string input = line.Trim();
-                if (input.Length > 0) dispatcher.BeginInvoke(() => RunCommand(input));
-            }
-        }) { IsBackground = true, Name = "ConsoleInput" };
-        thread.Start();
-    }
-
-    void RunCommand(string input)
-    {
-        int space = input.IndexOf(' ');
-        string command = (space < 0 ? input : input[..space]).ToLowerInvariant();
-        string argument = space < 0 ? "" : input[(space + 1)..].Trim().Trim('"');
-
-        switch (command)
-        {
-            case "edit":
-                SetEditMode(!editMode);
-                break;
-            case "list":
-                foreach (string path in Directory.EnumerateFiles(assetsDir).Where(ImageLoader.IsSupported))
-                {
-                    string name = Path.GetFileName(path);
-                    Console.WriteLine(windows.TryGetValue(name, out var w)
-                        ? $"  [shown ] {name} ({w.Describe()})"
-                        : $"  [hidden] {name}");
-                }
-                break;
-            case "show" when argument.Length > 0:
-                Show(argument.Equals("all", StringComparison.OrdinalIgnoreCase) ? null : argument);
-                break;
-            case "hide" when argument.Length > 0:
-                if (argument.Equals("all", StringComparison.OrdinalIgnoreCase)) HideAll();
-                else Hide(argument);
-                break;
-            case "quit" or "exit":
-                Quit();
-                break;
-            default:
-                PrintHelp();
-                break;
-        }
-    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
 }

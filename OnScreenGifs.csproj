@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <!-- Exe (not WinExe) so a console window shows logs and accepts commands. -->
-    <OutputType>Exe</OutputType>
+    <!-- WinExe: no console window; the manager window shows the log instead. -->
+    <OutputType>WinExe</OutputType>
     <TargetFramework>net11.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <ImplicitUsings>disable</ImplicitUsings>
@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <None Remove="assets\**" />
+    <None Remove="publish\**" />
     <None Remove="overlays.json" />
   </ItemGroup>
 

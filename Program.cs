@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Windows;
 
 namespace OnScreenGifs;
@@ -9,30 +10,55 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        // Two copies would fight over the hotkeys and the layout file.
+        using var instance = new Mutex(true, @"Local\OnScreenGifs.SingleInstance", out bool isFirst);
+        if (!isFirst)
+        {
+            MessageBox.Show("OnScreenGifs is already running.", "OnScreenGifs", MessageBoxButton.OK, MessageBoxImage.Information);
+            return 1;
+        }
+
         // Optional first argument: path to the assets folder.
         string assetsDir = args.Length > 0 ? Path.GetFullPath(args[0]) : FindAssetsDir();
         Directory.CreateDirectory(assetsDir);
 
-        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        // Closing the manager window quits everything.
+        var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+        app.DispatcherUnhandledException += (_, e) =>
+        {
+            OverlayManager.Log($"ERROR: {e.Exception}");
+            MessageBox.Show(e.Exception.Message, "OnScreenGifs error", MessageBoxButton.OK, MessageBoxImage.Error);
+            e.Handled = true;
+        };
+
         var manager = new OverlayManager(assetsDir);
-        app.Startup += (_, _) => manager.Start();
+        app.Startup += (_, _) =>
+        {
+            // WPF makes the first window created the main window, so the manager window must
+            // exist before any overlay does.
+            var window = new ManagerWindow(manager);
+            app.MainWindow = window;
+            manager.Start();
+            window.Show();
+        };
         app.Exit += (_, _) => manager.Stop();
         return app.Run();
     }
 
-    // Looks for "assets" in the current directory, then walks up from the build output
-    // folder (bin\Debug\...) so `dotnet run` finds the project's assets folder.
+    // The assets folder sits next to the program. When run with `dotnet run` the program is in
+    // bin\...\, so walk up to the project folder instead.
     static string FindAssetsDir()
     {
-        string cwdAssets = Path.Combine(Directory.GetCurrentDirectory(), "assets");
-        if (Directory.Exists(cwdAssets)) return cwdAssets;
+        // Not AppContext.BaseDirectory: the single-file exe unpacks itself to a temp folder,
+        // and that is where BaseDirectory points.
+        string exeDir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+        string nextToExe = Path.Combine(exeDir, "assets");
+        if (Directory.Exists(nextToExe)) return nextToExe;
 
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "assets");
-            if (Directory.Exists(candidate)) return candidate;
-            if (File.Exists(Path.Combine(dir.FullName, "OnScreenGifs.csproj"))) return candidate;
-        }
-        return cwdAssets;
+        for (var dir = new DirectoryInfo(exeDir); dir != null; dir = dir.Parent)
+            if (File.Exists(Path.Combine(dir.FullName, "OnScreenGifs.csproj")))
+                return Path.Combine(dir.FullName, "assets");
+
+        return nextToExe;
     }
 }
