@@ -35,6 +35,12 @@ sealed class OverlayWindow : Window
     readonly DispatcherTimer redecodeTimer;
     readonly Wanderer wanderer;
     DateTime lastMoveNotice;
+
+    // Set while TopmostKeeper re-stacks an overlay (z-order only). WPF's handling of a window-pos
+    // change costs 3-5 ms of UI thread and isn't needed when only the z-order changes.
+    // Never use it for real moves: WPF's next redraw would put the window back where it thinks
+    // it is.
+    static bool quietMove;
     ImageData data;
     AnimationPlayer player;
     double aspect = 1;
@@ -150,6 +156,7 @@ sealed class OverlayWindow : Window
         {
             SetExStyle(WS_EX_TOOLWINDOW, true); // keep out of Alt+Tab
             SetExStyle(WS_EX_TRANSPARENT, !this.editMode);
+            HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(QuietMoveHook);
         };
         Loaded += (_, _) =>
         {
@@ -459,6 +466,8 @@ sealed class OverlayWindow : Window
         menu.Items.Add(Item("Open assets folder", manager.OpenAssetsFolder));
         menu.Items.Add(new Separator());
 
+        menu.Items.Add(Item("Fullscreen overlay (all images)", () => manager.SetFullscreenOverlay(!manager.FullscreenOverlay),
+            isChecked: manager.FullscreenOverlay));
         menu.Items.Add(Item("Leave edit mode (Ctrl+Alt+O)", () => manager.SetEditMode(false)));
         menu.Items.Add(Item("Quit", manager.Quit));
 
@@ -478,7 +487,29 @@ sealed class OverlayWindow : Window
         return brush;
     }
 
+    // --- Quiet moves ------------------------------------------------------------
+
+    // Re-stacks the window (z-order only) without WPF's window-pos handling.
+    public static void RestackQuietly(IntPtr hwnd, IntPtr after)
+    {
+        quietMove = true;
+        try
+        {
+            Native.SetWindowPos(hwnd, after, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
+        }
+        finally { quietMove = false; }
+    }
+
+    static IntPtr QuietMoveHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (quietMove && msg is WM_WINDOWPOSCHANGING or WM_WINDOWPOSCHANGED or WM_MOVE) handled = true;
+        return IntPtr.Zero;
+    }
+
     // --- Win32 interop -------------------------------------------------------
+
+    const int WM_MOVE = 0x0003, WM_WINDOWPOSCHANGING = 0x0046, WM_WINDOWPOSCHANGED = 0x0047;
 
     const int GWL_EXSTYLE = -20;
     const int WS_EX_TRANSPARENT = 0x20;

@@ -45,6 +45,15 @@ The right side shows the settings of the selected image. Changes apply to the ov
 
 The bar at the bottom shows the latest message; click it to open the full log.
 
+## Fullscreen overlay
+
+The **Fullscreen overlay** button in the manager's toolbar (also in the right-click menu) applies to all images.
+
+- **Off (default):** the overlays are ordinary always-on-top windows. A fullscreen game can cover them.
+- **On:** the app puts the overlays back on top whenever another window comes to the front, and checks again every half second. This keeps them above borderless/windowed-fullscreen games and most games set to "Fullscreen" on Windows 10/11.
+
+It never injects anything into a game; it only moves the app's own windows. It cannot draw over a game in true exclusive fullscreen. If the overlays still disappear in a game, switch the game to borderless or windowed fullscreen, or make sure "Disable fullscreen optimizations" is unticked in the game exe's Properties → Compatibility.
+
 ## Rotation, flipping and facing
 
 - **Rotation** turns the image around its center. The overlay window grows to fit the turned image. In edit mode only the image itself can be grabbed; the empty corners around it let clicks through.
@@ -56,7 +65,8 @@ The bar at the bottom shows the latest message; click it to open the full log.
 
 Each image can move around the screen on its own, in one of two modes. Only one mode can be on at a time. Moving images turn (flip) to face the way they walk, using their default facing.
 
-- **Move randomly:** the image walks in a straight line to a random point on any monitor, pauses, then picks the next point. The whole image always fits on the screen, above the taskbar.
+- **Move randomly:** the image walks in a straight line to a random point on the chosen monitors, pauses, then picks the next point. The whole image always fits on the screen, above the taskbar.
+  - **Random walks go to:** tick *All monitors*, or untick it and choose single monitors (listed left to right, as arranged in Windows display settings). Unticking *All monitors* starts with the monitor the image is on. At least one stays ticked. Monitors are remembered by Windows' display name (`DISPLAY1`…); a chosen monitor that's unplugged is listed as *not connected*, and if none of the chosen ones is connected, the image walks on all of them. Changing the choice makes it pick a new point right away.
 - **Follow manual path:** the image walks along points you draw, from the first to the last, then back again, and repeats. It pauses only at both ends.
 
 Settings, per image:
@@ -132,3 +142,5 @@ Everything is saved in `overlays.json` next to the app, per image: position, wid
 ## Tuning
 
 If you'd rather trade more memory for less CPU, or the other way round, change `PerGifCacheBytes` and `TotalCacheBytes` at the top of [`OverlayManager.cs`](OverlayManager.cs).
+
+Moving images update their position 30 times a second (`MovesPerSecond` in [`Wanderer.cs`](Wanderer.cs)). Each move makes the app wait for the screen redraw of the moved window, which takes longer the more GIFs are showing, so a higher number makes the movement smoother but the app slower to respond.

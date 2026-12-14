@@ -158,6 +158,16 @@ static class PathEditor
 
         IntPtr MouseHook(int code, IntPtr wParam, IntPtr lParam)
         {
+            try { return MouseHookCore(code, wParam, lParam); }
+            catch (Exception ex)
+            {
+                OverlayManager.Log($"Path drawing error: {ex.Message}");
+                return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+            }
+        }
+
+        IntPtr MouseHookCore(int code, IntPtr wParam, IntPtr lParam)
+        {
             if (code >= 0 && !ended)
             {
                 switch ((int)wParam)
@@ -180,6 +190,16 @@ static class PathEditor
         }
 
         IntPtr KeyHook(int code, IntPtr wParam, IntPtr lParam)
+        {
+            try { return KeyHookCore(code, wParam, lParam); }
+            catch (Exception ex)
+            {
+                OverlayManager.Log($"Path drawing error: {ex.Message}");
+                return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+            }
+        }
+
+        IntPtr KeyHookCore(int code, IntPtr wParam, IntPtr lParam)
         {
             if (code >= 0 && !ended)
             {
@@ -391,7 +411,7 @@ static class Native
 {
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000;
-    public const uint SWP_NOSIZE = 0x0001, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_NOOWNERZORDER = 0x0200;
+    public const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_NOOWNERZORDER = 0x0200;
     public static readonly IntPtr HWND_TOPMOST = new(-1);
 
     public const int WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14;
@@ -407,14 +427,32 @@ static class Native
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X, Y; }
 
-    [StructLayout(LayoutKind.Sequential)]
-    struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct MONITORINFOEX
+    {
+        public int cbSize;
+        public RECT rcMonitor, rcWork;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+    }
+    const uint MONITORINFOF_PRIMARY = 1;
+
+    // Device is Windows' name for the display ("\\.\DISPLAY1"); it identifies a monitor in the settings.
+    public sealed record Monitor(string Device, RECT Bounds, RECT Work, bool Primary)
+    {
+        public string ShortName => Device.StartsWith(@"\\.\", StringComparison.Ordinal) ? Device[4..] : Device;
+    }
 
     public delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
     delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, ref RECT rect, IntPtr data);
 
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern IntPtr GetTopWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int index);
@@ -424,18 +462,20 @@ static class Native
     [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string? name);
     [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
-    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
 
-    // The work area (screen minus taskbar) of every monitor, in physical px.
-    public static List<RECT> WorkAreas()
+    // Every connected monitor, left to right, in physical px. Work = the screen minus the taskbar.
+    public static List<Monitor> Monitors()
     {
-        var areas = new List<RECT>();
+        var list = new List<Monitor>();
         EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (monitor, _, ref _, _) =>
         {
-            var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
-            if (GetMonitorInfo(monitor, ref info)) areas.Add(info.rcWork);
+            var info = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
+            if (GetMonitorInfo(monitor, ref info))
+                list.Add(new Monitor(info.szDevice ?? "", info.rcMonitor, info.rcWork, (info.dwFlags & MONITORINFOF_PRIMARY) != 0));
             return true;
         }, IntPtr.Zero);
-        return areas;
+        list.Sort((a, b) => a.Bounds.Left != b.Bounds.Left ? a.Bounds.Left.CompareTo(b.Bounds.Left) : a.Bounds.Top.CompareTo(b.Bounds.Top));
+        return list;
     }
 }

@@ -28,6 +28,9 @@ sealed class MovementSettings
 
     // Move randomly.
     public bool Enabled { get; set; }
+    // The monitors random walks may go to, by device name ("\\.\DISPLAY1"); null = all monitors.
+    // If none of them is connected, it uses all.
+    public List<string>? Monitors { get; set; }
     // Follow the manual path: point by point to the end, then back (pausing only at both ends).
     public bool FollowPath { get; set; }
     public List<PathPoint>? Path { get; set; }
@@ -90,6 +93,8 @@ sealed class SettingsStore
     {
         public Dictionary<string, OverlayEntry> Images { get; set; } = new();
         public Dictionary<string, FolderEntry> Folders { get; set; } = new();
+        // Keep the overlays above fullscreen games (applies to all of them).
+        public bool FullscreenOverlay { get; set; }
     }
 
     readonly string path;
@@ -99,6 +104,8 @@ sealed class SettingsStore
     public SettingsStore(string path) => this.path = path;
 
     public string FilePath => path;
+
+    public bool FullscreenOverlay { get; set; }
 
     public OverlayEntry Get(string key)
     {
@@ -164,6 +171,7 @@ sealed class SettingsStore
                 if (loaded == null) return;
                 images = new(loaded.Images, StringComparer.OrdinalIgnoreCase);
                 folders = new(loaded.Folders, StringComparer.OrdinalIgnoreCase);
+                FullscreenOverlay = loaded.FullscreenOverlay;
             }
             else
             {
@@ -184,6 +192,7 @@ sealed class SettingsStore
         {
             var data = new FileFormat
             {
+                FullscreenOverlay = FullscreenOverlay,
                 Images = images.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value),
                 Folders = folders.Where(kv => kv.Value.HotKey != null).OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(kv => kv.Key, kv => kv.Value),

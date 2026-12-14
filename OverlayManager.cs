@@ -89,6 +89,19 @@ sealed class OverlayManager
     public IReadOnlyList<string> Folders => folders;
     public bool EditMode => editMode;
     public bool EditHotKeyFailed => editHotKeyFailed;
+    public bool FullscreenOverlay => settings.FullscreenOverlay;
+
+    // Global: keep all overlays above fullscreen games. Off = plain always-on-top, as before.
+    public void SetFullscreenOverlay(bool on)
+    {
+        settings.FullscreenOverlay = on;
+        TopmostKeeper.SetEnabled(on);
+        Log(on
+            ? "Fullscreen overlay ON: overlays are kept above fullscreen games (borderless / most Win10-11 fullscreen; not true exclusive fullscreen)."
+            : "Fullscreen overlay OFF: normal always-on-top.");
+        SaveNow();
+        StateChanged?.Invoke();
+    }
 
     public void Start()
     {
@@ -111,6 +124,7 @@ sealed class OverlayManager
         watcher.Renamed += (_, _) => ScheduleRescan();
         watcher.EnableRaisingEvents = true;
 
+        TopmostKeeper.SetEnabled(settings.FullscreenOverlay);
         RegisterHotKeys();
         if (editHotKeyFailed)
             Log("WARNING: Ctrl+Alt+O is already taken by another program. Use the Edit mode button instead.");
@@ -119,6 +133,7 @@ sealed class OverlayManager
     public void Stop()
     {
         SaveNow();
+        TopmostKeeper.SetEnabled(false);
         hotKeys?.Dispose();
         watcher?.Dispose();
     }
@@ -253,6 +268,17 @@ sealed class OverlayManager
             if (on) m.FollowPath = false;
         }, restart: true);
         Log(on ? $"Moving randomly: {key}" : $"Stopped moving: {key}");
+    }
+
+    // Which monitors random walks go to: null or empty = all. A walk in progress starts over,
+    // so it doesn't finish its way to a monitor that was just taken off.
+    public void SetRandomMonitors(string key, List<string>? devices)
+    {
+        var chosen = devices is { Count: > 0 } ? new List<string>(devices) : null;
+        bool random = settings.Get(key).Movement.Enabled;
+        SetMovement(key, m => m.Monitors = chosen, restart: random);
+        Log(chosen == null ? $"{key} walks on all monitors."
+            : $"{key} walks on {string.Join(", ", chosen.Select(d => d.Replace(@"\\.\", "")))}.");
     }
 
     public void SetFollowPath(string key, bool on)

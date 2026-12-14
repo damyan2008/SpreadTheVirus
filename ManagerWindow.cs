@@ -55,6 +55,7 @@ sealed class ManagerWindow : Window
     readonly TreeView tree;
     readonly ContentControl detailsHost;
     readonly ToggleButton editToggle;
+    readonly ToggleButton fullscreenToggle;
     readonly TextBlock statusText;
     readonly ListBox logList;
     readonly TextBlock emptyHint;
@@ -75,6 +76,11 @@ sealed class ManagerWindow : Window
     TextBlock? titleText, infoText, stateText, opacityValue, rotationValue, facingText;
     ComboBox? defaultFacingBox;
     CheckBox? moveCheck, followCheck;
+    StackPanel? monitorPanel;
+    TextBlock? monitorNote;
+    CheckBox? allMonitorsCheck;
+    readonly List<(CheckBox Box, string Device)> monitorChecks = new();
+    string monitorLayout = ""; // the monitor checkboxes are rebuilt only when this changes
     Button? pathButton;
     Slider? speedSlider;
     TextBlock? speedValue, moveStateText;
@@ -103,6 +109,12 @@ sealed class ManagerWindow : Window
         editToggle.ToolTip = "Edit mode: drag overlays to move them, mouse wheel resizes, Ctrl+wheel changes opacity, Shift+wheel rotates, right-click for a menu.";
         var toolbar = new WrapPanel { Margin = new Thickness(8, 8, 8, 4) };
         toolbar.Children.Add(editToggle);
+        fullscreenToggle = new ToggleButton { Content = "Fullscreen overlay", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(6, 0, 0, 0) };
+        fullscreenToggle.Click += (_, _) => manager.SetFullscreenOverlay(fullscreenToggle.IsChecked == true);
+        fullscreenToggle.ToolTip = "For all images. On: keeps them above fullscreen games by re-placing them on top whenever " +
+            "another window comes to the front. No injection into games. Works with borderless and most Windows 10/11 " +
+            "fullscreen games; true exclusive fullscreen can't be drawn over.\nOff: normal always-on-top.";
+        toolbar.Children.Add(fullscreenToggle);
         toolbar.Children.Add(Gap());
         toolbar.Children.Add(MakeButton("Show all", manager.ShowAll));
         toolbar.Children.Add(MakeButton("Hide all", manager.HideAll));
@@ -357,6 +369,7 @@ sealed class ManagerWindow : Window
     {
         updating = true;
         editToggle.IsChecked = manager.EditMode;
+        fullscreenToggle.IsChecked = manager.FullscreenOverlay;
         updating = false;
         editToggle.Content = manager.EditHotKeyFailed ? "Edit mode" : "Edit mode  (Ctrl+Alt+O)";
 
@@ -534,7 +547,11 @@ sealed class ManagerWindow : Window
         previewImage = null;
         titleText = infoText = stateText = opacityValue = rotationValue = facingText = null;
         defaultFacingBox = null;
-        moveCheck = followCheck = null;
+        moveCheck = followCheck = allMonitorsCheck = null;
+        monitorPanel = null;
+        monitorNote = null;
+        monitorChecks.Clear();
+        monitorLayout = "";
         pathButton = null;
         speedSlider = null;
         speedValue = moveStateText = null;
@@ -664,9 +681,14 @@ sealed class ManagerWindow : Window
         panel.Children.Add(defaultRow);
 
         panel.Children.Add(SectionHeader("Movement"));
-        moveCheck = new CheckBox { Content = "Move randomly", ToolTip = "Walks to random points on any monitor, pausing at each. Frozen while in edit mode." };
+        moveCheck = new CheckBox { Content = "Move randomly", ToolTip = "Walks to random points on the chosen monitors, pausing at each. Frozen while in edit mode." };
         moveCheck.Click += (_, _) => manager.SetMoveRandomly(key, moveCheck.IsChecked == true);
         panel.Children.Add(moveCheck);
+        panel.Children.Add(new TextBlock { Text = "Random walks go to:", Foreground = Brushes.Gray, Margin = new Thickness(20, 4, 0, 2) });
+        monitorPanel = new StackPanel { Margin = new Thickness(20, 0, 0, 0) };
+        panel.Children.Add(monitorPanel);
+        monitorNote = new TextBlock { Foreground = Brushes.Gray, Margin = new Thickness(20, 2, 0, 0), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        panel.Children.Add(monitorNote);
         followCheck = new CheckBox
         {
             Content = "Follow manual path",
@@ -758,6 +780,82 @@ sealed class ManagerWindow : Window
             MakeButton("Rename…", () => Rename(node)),
             MakeButton("Delete", () => Delete(node)),
             MakeButton("Show in Explorer", () => manager.OpenInExplorer(key))));
+    }
+
+    // "All monitors" plus one checkbox per monitor (left to right, as arranged in Windows), and
+    // one for each chosen monitor that isn't connected now, so it can still be unticked.
+    void UpdateMonitorChecks(string key, MovementSettings move)
+    {
+        if (monitorPanel == null) return;
+        var connected = Native.Monitors();
+        var chosen = move.Monitors;
+        var missing = chosen?.Where(d => !connected.Any(m => m.Device.Equals(d, StringComparison.OrdinalIgnoreCase))).ToList()
+            ?? new List<string>();
+
+        string layout = string.Join("|", connected.Select(m =>
+            $"{m.Device}:{m.Bounds.Left},{m.Bounds.Top},{m.Bounds.Right},{m.Bounds.Bottom},{m.Primary}")) + "#" + string.Join("|", missing);
+        if (layout != monitorLayout)
+        {
+            monitorLayout = layout;
+            monitorPanel.Children.Clear();
+            monitorChecks.Clear();
+
+            allMonitorsCheck = new CheckBox { Content = "All monitors" };
+            allMonitorsCheck.Click += (_, _) =>
+            {
+                if (allMonitorsCheck.IsChecked == true) manager.SetRandomMonitors(key, null);
+                else manager.SetRandomMonitors(key, new List<string> { MonitorOf(key) ?? connected.FirstOrDefault(m => m.Primary)?.Device ?? "" });
+            };
+            monitorPanel.Children.Add(allMonitorsCheck);
+
+            foreach (var m in connected)
+            {
+                int w = m.Bounds.Right - m.Bounds.Left, h = m.Bounds.Bottom - m.Bounds.Top;
+                AddMonitorCheck(key, m.Device, $"{m.ShortName}  ({w} × {h}{(m.Primary ? ", main display" : "")})",
+                    $"At {m.Bounds.Left}, {m.Bounds.Top} (physical pixels)");
+            }
+            foreach (var device in missing)
+                AddMonitorCheck(key, device, $"{device.Replace(@"\\.\", "")}  (not connected)", "Used again when it is connected");
+        }
+
+        allMonitorsCheck!.IsChecked = chosen == null;
+        foreach (var (box, device) in monitorChecks)
+        {
+            box.IsEnabled = chosen != null;
+            box.IsChecked = chosen == null || chosen.Contains(device, StringComparer.OrdinalIgnoreCase);
+        }
+        bool noneConnected = chosen != null && missing.Count == chosen.Count;
+        monitorNote!.Text = "None of the chosen monitors is connected, so it walks on all of them.";
+        monitorNote.Visibility = noneConnected ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    void AddMonitorCheck(string key, string device, string text, string tip)
+    {
+        var box = new CheckBox { Content = text, ToolTip = tip, Margin = new Thickness(0, 2, 0, 0) };
+        box.Click += (_, _) =>
+        {
+            var list = manager.EntryFor(key).Movement.Monitors?.ToList() ?? new List<string>();
+            list.RemoveAll(d => d.Equals(device, StringComparison.OrdinalIgnoreCase));
+            if (box.IsChecked == true) list.Add(device);
+            if (list.Count == 0)
+            {
+                box.IsChecked = true; // at least one stays chosen; tick "All monitors" for all
+                return;
+            }
+            manager.SetRandomMonitors(key, list);
+        };
+        monitorChecks.Add((box, device));
+        monitorPanel!.Children.Add(box);
+    }
+
+    // The monitor the image's center is on, or null if it isn't showing.
+    string? MonitorOf(string key)
+    {
+        if (manager.WindowFor(key) is not { } window) return null;
+        IntPtr hwnd = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero || !Native.GetWindowRect(hwnd, out var r)) return null;
+        int x = (r.Left + r.Right) / 2, y = (r.Top + r.Bottom) / 2;
+        return Native.Monitors().FirstOrDefault(m => x >= m.Bounds.Left && x < m.Bounds.Right && y >= m.Bounds.Top && y < m.Bounds.Bottom)?.Device;
     }
 
     void BuildFolderDetails(StackPanel panel, Node? node)
@@ -854,6 +952,7 @@ sealed class ManagerWindow : Window
         int pathPoints = move.Path?.Count ?? 0;
         bool following = move.FollowPath && pathPoints >= 2;
         moveCheck!.IsChecked = move.Enabled;
+        UpdateMonitorChecks(key, move);
         followCheck!.IsChecked = move.FollowPath;
         followCheck.IsEnabled = pathPoints >= 2;
         followCheck.Content = pathPoints >= 2 ? $"Follow manual path ({pathPoints} points)" : "Follow manual path (no path yet)";
