@@ -296,6 +296,20 @@ sealed class OverlayManager
         Log(on ? $"Following its path: {key}" : $"Stopped following its path: {key}");
     }
 
+    // The degrees a path point turns the overlay by; takes effect the next time it reaches a point.
+    public void SetPathPointRotate(string key, int index, double degrees)
+    {
+        if (settings.Get(key).Movement.Path is not { } path || index < 0 || index >= path.Count) return;
+        SetMovement(key, _ => path[index].Rotate = Math.Clamp(Math.Round(degrees, 1), -3600, 3600));
+    }
+
+    // Whether a path point flips the overlay; takes effect the next time it reaches a point.
+    public void SetPathPointFlip(string key, int index, bool on)
+    {
+        if (settings.Get(key).Movement.Path is not { } path || index < 0 || index >= path.Count) return;
+        SetMovement(key, _ => path[index].Flip = on);
+    }
+
     // Stops the overlay where it is and lets the user click a new path from there.
     // The old path is replaced only when the new one is finished; Esc keeps it.
     public void StartPathDrawing(string key)
@@ -309,7 +323,7 @@ sealed class OverlayManager
         bool wasRandom = movement.Enabled, wasFollowing = movement.FollowPath;
         SetMovement(key, m => m.Enabled = m.FollowPath = false, restart: true);
 
-        PathEditor.Start(window, points =>
+        PathEditor.Start(window, (points, loop) =>
         {
             if (points == null)
             {
@@ -321,15 +335,17 @@ sealed class OverlayManager
                 }, restart: true);
                 return;
             }
+            window.ResetPathPose(); // take off the old path's turns and flips
             SetMovement(key, m =>
             {
                 m.Path = points;
+                m.Loop = loop;
                 m.PathIndex = 1;
                 m.PathForward = true;
                 m.FollowPath = true;
                 m.Enabled = false;
             }, restart: true);
-            Log($"New path for {key}: {points.Count} points{(editMode ? " (it starts when edit mode is off)" : "")}.");
+            Log($"New {(loop ? "loop" : "path")} for {key}: {points.Count} points{(editMode ? " (it starts when edit mode is off)" : "")}.");
         });
     }
 

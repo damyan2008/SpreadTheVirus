@@ -12,6 +12,16 @@ static class Program
     {
         // Two copies would fight over the hotkeys and the layout file.
         using var instance = new Mutex(true, @"Local\OnScreenGifs.SingleInstance", out bool isFirst);
+
+        // Started by an update: the old version is still quitting, so wait for it.
+        bool afterUpdate = args.Length > 0 && args[0] == Updater.AfterUpdateArg;
+        if (afterUpdate) args = args[1..];
+        if (!isFirst && afterUpdate)
+        {
+            try { isFirst = instance.WaitOne(TimeSpan.FromSeconds(30)); }
+            catch (AbandonedMutexException) { isFirst = true; } // it quit without releasing: ours now
+        }
+
         if (!isFirst)
         {
             MessageBox.Show("OnScreenGifs is already running.", "OnScreenGifs", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -40,6 +50,8 @@ static class Program
             app.MainWindow = window;
             manager.Start();
             window.Show();
+            if (afterUpdate) OverlayManager.Log($"Updated to v{Updater.ShortVersion(Updater.CurrentVersion)}");
+            Updater.CleanUpInBackground();
         };
         app.Exit += (_, _) => manager.Stop();
         return app.Run();

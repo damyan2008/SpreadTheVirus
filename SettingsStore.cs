@@ -18,6 +18,13 @@ sealed class PathPoint
 {
     public double X { get; set; }
     public double Y { get; set; }
+    // Degrees the overlay turns when it reaches this point (clockwise as the image looks unflipped,
+    // so the turn mirrors along with it). Walking back, reaching the point again undoes it. At the
+    // two ends, where it turns around, the turn lasts for the whole trip until the other end.
+    public double Rotate { get; set; }
+    // Mirrors the overlay around its own (tilted) axis when it reaches this point, after the turn,
+    // with the same undo rules as Rotate. On a wall that turns it around.
+    public bool Flip { get; set; }
 }
 
 // "Move randomly" / "Follow manual path" settings and the walk in progress, so it carries on
@@ -34,8 +41,15 @@ sealed class MovementSettings
     // Follow the manual path: point by point to the end, then back (pausing only at both ends).
     public bool FollowPath { get; set; }
     public List<PathPoint>? Path { get; set; }
+    // A closed path: after the last point it walks on to the first and goes round and round,
+    // without pausing. Point turns and flips then apply every lap, with nothing undone.
+    public bool Loop { get; set; }
     public int PathIndex { get; set; } = 1;        // the point it is walking to
     public bool PathForward { get; set; } = true;  // false while backtracking
+    // The turn and mirror the path's points have applied so far (in the image's own frame), so
+    // they can be taken back exactly, even after a value was edited.
+    public double PathTurned { get; set; }
+    public bool PathFlipped { get; set; }
     // DIPs (screen pixels at 100% scale) per second.
     public double Speed { get; set; } = 150;
     public PauseMode PauseMode { get; set; } = PauseMode.Random;

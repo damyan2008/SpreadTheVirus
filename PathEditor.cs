@@ -13,6 +13,8 @@ namespace OnScreenGifs;
 // Drawing a manual movement path on screen:
 //   click = add a point ("O"), right-click / Enter = finish, Backspace = undo, Esc = cancel.
 //   Holding Ctrl keeps the next segment exactly horizontal or vertical.
+//   A point on (or overlapping) the first point's "O" snaps to it, closes the path into a loop
+//   and finishes. Only the first point does this.
 // A dashed ASCII line follows the cursor from the last point.
 //
 // Kept cheap: clicks and keys are caught with low-level hooks (installed only while drawing),
@@ -25,8 +27,9 @@ static class PathEditor
 
     public static bool IsActive => current != null;
 
-    // `done` gets the points (physical screen px, first = the overlay's center), or null if cancelled.
-    public static void Start(OverlayWindow window, Action<List<PathPoint>?> done)
+    // `done` gets the points (physical screen px, first = the overlay's center), or null if
+    // cancelled, and whether the path was closed into a loop (the last point leads back to the first).
+    public static void Start(OverlayWindow window, Action<List<PathPoint>?, bool> done)
     {
         current?.Cancel();
         var session = new Session(window, done);
@@ -38,7 +41,7 @@ static class PathEditor
     sealed class Session
     {
         readonly OverlayWindow target;
-        readonly Action<List<PathPoint>?> done;
+        readonly Action<List<PathPoint>?, bool> done;
         readonly List<PathPoint> points = new();
         readonly List<MarkWindow> marks = new(); // marks[i] draws point i (and the segment into it)
         readonly MarkWindow live = new();
@@ -49,7 +52,7 @@ static class PathEditor
         bool ctrlDown = (Native.GetAsyncKeyState(Native.VK_CONTROL) & 0x8000) != 0;
         bool ended;
 
-        public Session(OverlayWindow target, Action<List<PathPoint>?> done)
+        public Session(OverlayWindow target, Action<List<PathPoint>?, bool> done)
         {
             this.target = target;
             this.done = done;
@@ -83,11 +86,11 @@ static class PathEditor
 
         public bool Ended => ended;
 
-        public void Cancel() => End(null);
+        public void Cancel() => End(null, false);
 
-        void Finish() => End(points.Count >= 2 ? new List<PathPoint>(points) : null);
+        void Finish() => End(points.Count >= 2 ? new List<PathPoint>(points) : null, false);
 
-        void End(List<PathPoint>? result)
+        void End(List<PathPoint>? result, bool loop)
         {
             if (ended) return;
             ended = true;
@@ -99,16 +102,19 @@ static class PathEditor
             live.Close();
             hint.Close();
             if (current == this) current = null;
-            done(result);
+            done(result, loop);
         }
 
         void OnTargetClosed(object? sender, EventArgs e) => Cancel();
 
         // The cursor position; with Ctrl held, snapped so the segment from the last point is
         // straight along the screen's x or y axis, whichever is closer to where the mouse is.
-        PathPoint? NextPoint()
+        // On the first point's "O" (with or without Ctrl), it snaps to the first point: `closes`.
+        PathPoint? NextPoint(out bool closes)
         {
+            closes = false;
             if (!Native.GetCursorPos(out var p)) return null;
+            var raw = new PathPoint { X = p.X, Y = p.Y };
             var point = new PathPoint { X = p.X, Y = p.Y };
             if (ctrlDown)
             {
@@ -116,12 +122,29 @@ static class PathEditor
                 if (Math.Abs(point.X - last.X) >= Math.Abs(point.Y - last.Y)) point.Y = last.Y; // horizontal
                 else point.X = last.X;                                                          // vertical
             }
+            if (points.Count >= 2 && (OnStart(raw) || OnStart(point)))
+            {
+                closes = true;
+                return new PathPoint { X = points[0].X, Y = points[0].Y };
+            }
             return point;
+        }
+
+        // Whether a new point's "O" would touch the first point's "O".
+        bool OnStart(PathPoint p)
+        {
+            double size = MarkWindow.DotSize * VisualTreeHelper.GetDpi(marks[0]).DpiScaleX;
+            return Math.Abs(p.X - points[0].X) < size && Math.Abs(p.Y - points[0].Y) < size;
         }
 
         void AddPoint()
         {
-            if (ended || NextPoint() is not { } point) return;
+            if (ended || NextPoint(out bool closes) is not { } point) return;
+            if (closes)
+            {
+                End(new List<PathPoint>(points), true);
+                return;
+            }
             var mark = new MarkWindow();
             mark.Draw(points[^1], point);
             points.Add(point);
@@ -152,7 +175,7 @@ static class PathEditor
 
         void UpdateLive()
         {
-            if (ended || NextPoint() is not { } point) return;
+            if (ended || NextPoint(out _) is not { } point) return;
             live.Draw(points[^1], point, dotAtEnd: false);
         }
 
@@ -254,7 +277,7 @@ static class PathEditor
                     {
                         Foreground = Brushes.White,
                         FontSize = 13,
-                        Text = $"Path for {target.Key}:  click = add point   ·   Ctrl = straight line   ·   right-click / Enter = finish   ·   " +
+                        Text = $"Path for {target.Key}:  click = add point   ·   Ctrl = straight line   ·   click the first O = close loop   ·   right-click / Enter = finish   ·   " +
                                "Backspace = undo   ·   Esc = cancel",
                     },
                 },
@@ -277,6 +300,7 @@ static class PathEditor
 // at B. Positioned and sized in physical pixels to just fit what it draws.
 sealed class MarkWindow : Window
 {
+    public const double DotSize = 20; // DIPs, the "O" box
     const int Pad = 16;           // physical px around the drawing
     const double FontPx = 15;     // DIPs
     static readonly Brush Back = Frozen(new SolidColorBrush(Color.FromArgb(140, 0, 0, 0)));
@@ -371,7 +395,7 @@ sealed class MarkWindow : Window
         }
         if (dotAtEnd)
         {
-            const double size = 20;
+            const double size = DotSize;
             var dot = new TextBlock
             {
                 Text = "O",

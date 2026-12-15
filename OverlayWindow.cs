@@ -341,9 +341,27 @@ sealed class OverlayWindow : Window
         manager.NotifyOverlayChanged(this);
     }
 
+    // Turns by `degrees` and then, if asked, mirrors, both around the image's own axis: as the
+    // image looks unflipped the turn is clockwise, and the mirror keeps the tilt (unlike Flip).
+    public void TurnOwnAxis(double degrees, bool mirrorIt)
+    {
+        rotation = NormalizeAngle(Math.Round(rotation + (flipped ? -degrees : degrees), 1));
+        if (mirrorIt)
+        {
+            flipped = !flipped;
+            mirror.ScaleX = flipped ? -1 : 1;
+        }
+        ApplyLayout(keepCenter: true);
+        UpdateLabel();
+        manager.SaveSoon();
+        manager.NotifyOverlayChanged(this);
+    }
+
     public void SaveSoon() => manager.SaveSoon();
 
     // Call after changing Movement. `restart` drops the walk in progress (the mode changed).
+    public void ResetPathPose() => wanderer.ResetPathPose();
+
     public void MovementChanged(bool restart)
     {
         if (restart) wanderer.Restart();

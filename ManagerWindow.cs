@@ -82,6 +82,9 @@ sealed class ManagerWindow : Window
     readonly List<(CheckBox Box, string Device)> monitorChecks = new();
     string monitorLayout = ""; // the monitor checkboxes are rebuilt only when this changes
     Button? pathButton;
+    StackPanel? pathPointsPanel;
+    readonly List<TextBox> pathPointBoxes = new();
+    readonly List<CheckBox> pathPointFlips = new();
     Slider? speedSlider;
     TextBlock? speedValue, moveStateText;
     RadioButton? randomPauseRadio, fixedPauseRadio;
@@ -122,6 +125,21 @@ sealed class ManagerWindow : Window
         toolbar.Children.Add(MakeButton("Add images…", () => manager.AddFromDialog(this, TargetFolderOfSelection())));
         toolbar.Children.Add(MakeButton("New folder…", () => NewFolder(TargetFolderOfSelection())));
         toolbar.Children.Add(MakeButton("Open assets folder", manager.OpenAssetsFolder));
+
+        // Update button, at the far right. Only in the published exe: under `dotnet run` there's
+        // no exe to replace.
+        var toolbarRow = new DockPanel();
+        if (Updater.IsPublishedExe)
+        {
+            var updateButton = MakeButton("Check for updates", () => { });
+            updateButton.Margin = new Thickness(6, 8, 8, 4);
+            updateButton.VerticalAlignment = VerticalAlignment.Top;
+            updateButton.ToolTip = $"This is v{Updater.ShortVersion(Updater.CurrentVersion)}.";
+            updateButton.Click += async (_, _) => await OnUpdateClick(updateButton);
+            DockPanel.SetDock(updateButton, Dock.Right);
+            toolbarRow.Children.Add(updateButton);
+        }
+        toolbarRow.Children.Add(toolbar);
 
         // --- Tree
         tree = new TreeView
@@ -203,9 +221,9 @@ sealed class ManagerWindow : Window
         logExpander.ToolTip = "Show the log";
 
         var root = new DockPanel();
-        DockPanel.SetDock(toolbar, Dock.Top);
+        DockPanel.SetDock(toolbarRow, Dock.Top);
         DockPanel.SetDock(logExpander, Dock.Bottom);
-        root.Children.Add(toolbar);
+        root.Children.Add(toolbarRow);
         root.Children.Add(logExpander);
         root.Children.Add(middle);
         Content = root;
@@ -562,6 +580,9 @@ sealed class ManagerWindow : Window
         widthBox = leftBox = topBox = null;
         sharpCheck = null;
         sizeButtons.Clear();
+        pathPointsPanel = null;
+        pathPointBoxes.Clear();
+        pathPointFlips.Clear();
 
         var panel = new StackPanel();
         if (selected is { IsFolder: false } file) BuildFileDetails(panel, file);
@@ -693,7 +714,7 @@ sealed class ManagerWindow : Window
         {
             Content = "Follow manual path",
             Margin = new Thickness(0, 4, 0, 0),
-            ToolTip = "Walks the drawn points one by one, then back. Pauses only at both ends.",
+            ToolTip = "Walks the drawn points one by one, then back, pausing only at both ends. A loop goes round and round without pausing.",
         };
         followCheck.Click += (_, _) => manager.SetFollowPath(key, followCheck.IsChecked == true);
         panel.Children.Add(followCheck);
@@ -701,8 +722,10 @@ sealed class ManagerWindow : Window
         pathButton.HorizontalAlignment = HorizontalAlignment.Left;
         pathButton.Margin = new Thickness(0, 6, 0, 0);
         pathButton.ToolTip = "Starts at the image's current position. Click to add points (hold Ctrl for a straight line), right-click or Enter to finish, " +
-            "Backspace to undo, Esc to cancel (keeps the old path).";
+            "Backspace to undo, Esc to cancel (keeps the old path). Clicking on the first point closes the path into a loop and finishes.";
         panel.Children.Add(pathButton);
+        pathPointsPanel = new StackPanel { Margin = new Thickness(20, 6, 0, 0) };
+        panel.Children.Add(pathPointsPanel);
         moveStateText = new TextBlock { Foreground = Brushes.Gray, Margin = new Thickness(0, 2, 0, 4), TextWrapping = TextWrapping.Wrap };
         panel.Children.Add(moveStateText);
 
@@ -955,8 +978,9 @@ sealed class ManagerWindow : Window
         UpdateMonitorChecks(key, move);
         followCheck!.IsChecked = move.FollowPath;
         followCheck.IsEnabled = pathPoints >= 2;
-        followCheck.Content = pathPoints >= 2 ? $"Follow manual path ({pathPoints} points)" : "Follow manual path (no path yet)";
+        followCheck.Content = pathPoints >= 2 ? $"Follow manual path ({pathPoints} points{(move.Loop ? ", loop" : "")})" : "Follow manual path (no path yet)";
         pathButton!.IsEnabled = window != null;
+        UpdatePathPoints(key, move.Path);
         moveStateText!.Text = !move.Enabled && !following ? (window == null ? "Show it to draw a path." : "Stays where you put it.")
             : hidden ? "Hidden: not moving; it carries on when shown."
             : manager.EditMode ? "Frozen while in edit mode."
@@ -976,6 +1000,49 @@ sealed class ManagerWindow : Window
         SetBox(topBox!, entry.Top?.ToString("0", CultureInfo.CurrentCulture) ?? "");
         sharpCheck!.IsChecked = entry.Pixelated;
         foreach (var button in sizeButtons) button.IsEnabled = native != null;
+    }
+
+    // One "Point N - Rotate: [ ]°" row per path point. Rows are rebuilt only when the number of
+    // points changes, so a box being typed in keeps its focus.
+    void UpdatePathPoints(string key, List<PathPoint>? path)
+    {
+        int count = path?.Count ?? 0;
+        if (pathPointBoxes.Count != count)
+        {
+            pathPointsPanel!.Children.Clear();
+            pathPointBoxes.Clear();
+            pathPointFlips.Clear();
+            for (int i = 0; i < count; i++)
+            {
+                int index = i;
+                var box = NumberBox(value => manager.SetPathPointRotate(key, index, value));
+                box.Width = 60;
+                box.ToolTip = "Degrees it turns when it reaches this point (negative = the other way). " +
+                    "Walking back, reaching the point again undoes the turn. At the first and last point it lasts for the whole trip, until it reaches the other end. On a loop it applies every lap, with nothing undone.";
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 3) };
+                row.Children.Add(new TextBlock { Text = $"Point {i + 1}  -  Rotate:  ", VerticalAlignment = VerticalAlignment.Center });
+                row.Children.Add(box);
+                row.Children.Add(new TextBlock { Text = " °", VerticalAlignment = VerticalAlignment.Center });
+                var flip = new CheckBox
+                {
+                    Content = "Flip",
+                    Margin = new Thickness(14, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = "Mirrors it around its own (tilted) axis when it reaches this point, after the rotation: on a wall that turns it around. " +
+                        "Walking back, reaching the point again undoes the flip. At the first and last point it lasts for the whole trip, until it reaches the other end. On a loop it applies every lap, with nothing undone.",
+                };
+                flip.Click += (_, _) => manager.SetPathPointFlip(key, index, flip.IsChecked == true);
+                row.Children.Add(flip);
+                pathPointsPanel.Children.Add(row);
+                pathPointBoxes.Add(box);
+                pathPointFlips.Add(flip);
+            }
+        }
+        for (int i = 0; i < count; i++)
+        {
+            SetBox(pathPointBoxes[i], path![i].Rotate.ToString("0.#", CultureInfo.CurrentCulture));
+            pathPointFlips[i].IsChecked = path[i].Flip;
+        }
     }
 
     static void SetBox(TextBox box, string text)
@@ -1201,6 +1268,49 @@ sealed class ManagerWindow : Window
         statusText.Foreground = isError ? ErrorBrush : SystemColors.ControlTextBrush;
         statusTimer.Stop();
         if (isError) statusTimer.Start();
+    }
+
+    // --- Updates ---------------------------------------------------------------
+
+    Updater.Release? pendingUpdate; // found by "Check for updates", fetched by "Download update"
+
+    async Task OnUpdateClick(Button button)
+    {
+        button.IsEnabled = false;
+        try
+        {
+            if (pendingUpdate == null)
+            {
+                button.Content = "Checking…";
+                string current = Updater.ShortVersion(Updater.CurrentVersion);
+                var latest = await Updater.GetLatestAsync();
+                if (latest != null && latest.Version > Updater.CurrentVersion)
+                {
+                    pendingUpdate = latest;
+                    OverlayManager.Log($"Update available: {latest.Tag} (this is v{current})");
+                }
+                else
+                {
+                    OverlayManager.Log($"Checked for updates: v{current} is up to date");
+                }
+            }
+            else
+            {
+                var release = pendingUpdate;
+                OverlayManager.Log($"Downloading {release.Tag}…");
+                var progress = new Progress<int>(p => button.Content = $"Downloading… {p}%");
+                await Updater.DownloadAndStartAsync(release, progress);
+                OverlayManager.Log($"Downloaded {release.Tag}, restarting");
+                manager.Quit();
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            OverlayManager.Log($"ERROR: Update {(pendingUpdate == null ? "check" : "download")} failed: {ex.Message}");
+        }
+        button.Content = pendingUpdate == null ? "Check for updates" : "Download update";
+        button.IsEnabled = true;
     }
 
     // --- Small builders --------------------------------------------------------

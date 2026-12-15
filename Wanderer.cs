@@ -12,7 +12,12 @@ namespace OnScreenGifs;
 // - Move randomly: walks in a straight line to a random point on any monitor, pauses, repeats.
 // - Follow manual path: walks the drawn points one by one, then back again (ping-pong), pausing
 //   only at both ends.
-// It turns (flips) to face the way it walks.
+// It turns (flips) to face the way it walks. Path points can also rotate it: reaching a point
+// adds that point's degrees and reaching it again on the way back takes them off. The two ends
+// are where it turns around: an end's turn lasts for the whole trip that starts there, until it
+// reaches the other end. A point can flip it the same way, around its own (tilted) axis: on a
+// wall that turns it around. Facing its way is still checked after, so on level ground a flip
+// that would make it walk backwards gets turned back.
 //
 // Works in physical screen pixels through Win32, so a walk from one monitor to another with a
 // different scale stays correct. Targets are where the overlay's CENTER should go. The position
@@ -31,6 +36,7 @@ sealed class Wanderer : IDisposable
     bool running;
     bool frozen;
     bool disposed;
+    bool facedUpsideDown; // UpsideDown when the facing was last set
 
     public Wanderer(OverlayWindow window, MovementSettings settings)
     {
@@ -136,6 +142,7 @@ sealed class Wanderer : IDisposable
     {
         if (!running) return;
         if (!PickTarget()) return;
+        if (PathMode && !settings.Loop) PoseTo(WalkingPose()); // first: it changes which way it should face
         FaceTowardsTarget();
         window.SaveSoon();
         MotionClock.Add(this);
@@ -156,6 +163,9 @@ sealed class Wanderer : IDisposable
             cy = rect.Top + h / 2.0;
             positionKnown = true;
         }
+
+        // The rotation changed mid-walk (e.g. from the manager) and it went over or back past 90°.
+        if (UpsideDown != facedUpsideDown) FaceTowardsTarget();
 
         double dx = tx - cx, dy = ty - cy;
         double distance = Math.Sqrt(dx * dx + dy * dy); // Pythagoras: length of the straight path
@@ -187,8 +197,21 @@ sealed class Wanderer : IDisposable
         if (!arrived) return true;
         settings.TargetX = settings.TargetY = null;
         window.SaveSoon();
-        if (PathMode && !AdvancePath()) StartWalk(); // a middle point of the path: keep going
-        else StartPause(NextPause());
+        if (PathMode)
+        {
+            if (settings.Loop) // every lap: this point's turn and flip, on top of the pose so far
+            {
+                var point = settings.Path![Math.Clamp(settings.PathIndex, 0, settings.Path.Count - 1)];
+                PoseTo(new PathPose(settings.PathTurned, settings.PathFlipped).Then(PathPose.Of(point)));
+            }
+            if (!AdvancePath())
+            {
+                StartWalk(); // a middle point of the path: keep going (and turn)
+                return IsWalking;
+            }
+            PoseTo(WalkingPose()); // an end: take on its turn and flip for the trip back
+        }
+        StartPause(NextPause());
         return IsWalking;
     }
 
@@ -197,11 +220,47 @@ sealed class Wanderer : IDisposable
     {
         int last = settings.Path!.Count - 1;
         int i = Math.Clamp(settings.PathIndex, 0, last);
+        if (settings.Loop) // round and round: never an end
+        {
+            settings.PathForward = true;
+            settings.PathIndex = i == last ? 0 : i + 1;
+            return false;
+        }
         bool atEnd = settings.PathForward ? i == last : i == 0;
         if (atEnd) settings.PathForward = !settings.PathForward; // turn around and backtrack
         settings.PathIndex = Math.Clamp(settings.PathForward ? i + 1 : i - 1, 0, last);
         return atEnd;
     }
+
+    // The path's pose while walking to the current target (and while pausing at the end this
+    // trip started from). Points act in order, in the image's own frame: a forward trip is the
+    // start point's action, then the middle points passed so far; a trip back is the middle
+    // points not yet passed back, then the far end's action. So reaching a point again on the
+    // way back takes its action off, and each end's action lasts its whole trip.
+    PathPose WalkingPose()
+    {
+        var path = settings.Path!;
+        int target = Math.Clamp(settings.PathIndex, 0, path.Count - 1);
+        int lastMiddle = Math.Min(settings.PathForward ? target - 1 : target, path.Count - 2);
+        var pose = settings.PathForward ? PathPose.Of(path[0]) : PathPose.None;
+        for (int i = 1; i <= lastMiddle; i++) pose = pose.Then(PathPose.Of(path[i]));
+        return settings.PathForward ? pose : pose.Then(PathPose.Of(path[^1]));
+    }
+
+    // Changes the overlay from the path pose applied so far to `wanted`, around its own axis,
+    // keeping whatever rotation or flip it had on top (from the user or from facing its way).
+    void PoseTo(PathPose wanted)
+    {
+        var current = new PathPose(settings.PathTurned, settings.PathFlipped);
+        var change = current.Inverse().Then(wanted);
+        settings.PathTurned = OverlayWindow.NormalizeAngle(Math.Round(wanted.Turn, 1));
+        settings.PathFlipped = wanted.Mirrored;
+        if (Math.Abs(OverlayWindow.NormalizeAngle(change.Turn)) < 0.05 && !change.Mirrored) return;
+        window.TurnOwnAxis(change.Turn, change.Mirrored);
+    }
+
+    // A new path replaces this one: take off the turns and flips it applied.
+    public void ResetPathPose() => PoseTo(PathPose.None);
 
     double NextPause()
     {
@@ -261,17 +320,35 @@ sealed class Wanderer : IDisposable
         return areas;
     }
 
-    // Flips the overlay so its current facing matches the walking direction.
+    // Tilted more than 90° either way. Flipping mirrors the tilt but keeps its size, so this
+    // doesn't change when it flips.
+    bool UpsideDown => Math.Abs(window.Rotation) > 90;
+
+    // Flips the overlay so it faces the walking direction. Upside down, the image's left and
+    // right are swapped on screen, so it then needs the opposite facing.
     void FaceTowardsTarget()
     {
+        facedUpsideDown = UpsideDown;
         if (settings.TargetX is not double tx) return;
         IntPtr hwnd = new WindowInteropHelper(window).Handle;
         if (hwnd == IntPtr.Zero || !Native.GetWindowRect(hwnd, out var rect)) return;
         double dx = tx - (rect.Left + rect.Right) / 2.0;
         if (Math.Abs(dx) < FacingDeadZone) return;
         var wanted = dx < 0 ? FacingDirection.Left : FacingDirection.Right;
+        if (facedUpsideDown) wanted = OverlayEntry.Opposite(wanted);
         if (window.CurrentFacing != wanted) window.Flip();
     }
+}
+
+// A rotation followed by a mirror in the image's own frame (mirror inside the rotation, like the
+// window draws it). Turns and mirrors don't commute, so poses combine in order.
+readonly record struct PathPose(double Turn, bool Mirrored)
+{
+    public static readonly PathPose None = new(0, false);
+    public static PathPose Of(PathPoint p) => new(p.Rotate, p.Flip);
+    // This, then `next` in the frame this leaves: mirrored, a turn goes the other way.
+    public PathPose Then(PathPose next) => new(Turn + (Mirrored ? -next.Turn : next.Turn), Mirrored ^ next.Mirrored);
+    public PathPose Inverse() => new(Mirrored ? Turn : -Turn, Mirrored);
 }
 
 // Drives all walking overlays from WPF's per-frame Rendering event, hooked up only while at
