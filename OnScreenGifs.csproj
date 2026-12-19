@@ -10,7 +10,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>OnScreenGifs</RootNamespace>
     <!-- Bump before every release; tag the GitHub release "v" + this (v1.4). The updater compares the two. -->
-    <Version>1.4</Version>
+    <Version>1.5</Version>
   </PropertyGroup>
 
   <ItemGroup>

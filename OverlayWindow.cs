@@ -142,7 +142,7 @@ sealed class OverlayWindow : Window
         Top = entry.Top ?? 100;
         image.Opacity = Math.Clamp(entry.Opacity, MinImageOpacity, 1);
         Movement = entry.Movement; // shared with the settings, so changes there apply live
-        wanderer = new Wanderer(this, Movement) { Frozen = editMode };
+        wanderer = new Wanderer(this, Movement) { Frozen = editMode || manager.AreaEditMode };
 
         redecodeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
         redecodeTimer.Tick += (_, _) =>
@@ -194,8 +194,16 @@ sealed class OverlayWindow : Window
         editMode = on;
         SetExStyle(WS_EX_TRANSPARENT, !on);
         ApplyEditVisuals();
-        wanderer.Frozen = on;
+        UpdateFrozen();
     }
+
+    // Walking pauses in edit mode and in area edit mode.
+    public void UpdateFrozen() => wanderer.Frozen = editMode || manager.AreaEditMode;
+
+    // The areas changed: a random walk in progress picks a new way.
+    public void ReplanAroundAreas() => wanderer.ReplanAroundAreas();
+
+    public OverlayManager Manager => manager;
 
     public void Reload(ImageData newData, DateTime stamp)
     {

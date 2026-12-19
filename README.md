@@ -74,7 +74,7 @@ Settings, per image:
 - **Speed:** 10–1000 pixels per second, measured at 100% screen scale.
 - **Pause:** either **Random**, a new random length between a minimum and a maximum each time (1–20 s by default), or **Fixed**, the same number of seconds every time.
 
-Movement stops in edit mode and starts again when you leave it. A hidden image doesn't move and keeps its position. After a restart, each image carries on with the walk or pause it was in.
+Movement stops in edit mode (and in area edit mode) and starts again when you leave it. A hidden image doesn't move and keeps its position. After a restart, each image carries on with the walk or pause it was in.
 
 ### Drawing a manual path
 
@@ -89,6 +89,25 @@ Click **Set manual movement path** in the manager window, or right-click the ima
 | Esc                      | Cancel and keep the old path                              |
 
 While you draw, clicks don't reach the apps behind. The points and lines disappear when you finish. Only the points' coordinates are saved: they mark where the center of the image goes.
+
+### Areas (keep in / avoid)
+
+Click **Areas** on the toolbar to open the area manager. Areas are rectangles on screen that apply to all images:
+
+- **Keep-in areas (green):** random walks stay inside them for the whole walk. Keep-in areas that don't touch work as separate pens: an image only goes where it can get to without leaving green.
+- **Avoid areas (red):** random walks go around them, along the shortest way found with A*.
+
+The image's size counts: it never squeezes through a gap narrower than itself. Areas of the same type that overlap or are less than 12 px apart act as one area for walking, but they are still drawn separately. If an image is inside an avoid area, or outside the keep-in areas, it first takes the shortest way out. If there is nowhere it can go, it waits and tries again, and the log says why.
+
+In the area manager:
+
+- **Add keep-in area / Add avoid area:** then press and drag a rectangle on screen. Esc or right-click cancels.
+- **On:** only areas that are on apply. An area that's off is kept, and drawn dashed.
+- Name, type, position and size can be edited in the list. Positions are in physical screen pixels. **Delete** removes an area.
+- **Show areas:** draws the areas on screen, click-through.
+- **Area edit mode:** pauses all movement and shows the areas. Drag an area to move it, drag its edges or corners to resize it, right-click it for a menu. Walks are replanned when you leave it. Areas are on top of everything in this mode; hold **Ctrl** to make them click-through and reach what's under them. Turning it on turns the normal edit mode off, and the other way round.
+
+Each image has a **Use areas** checkbox in its Movement section (on by default) to opt out. Manual paths ignore the areas.
 
 ## Keybinds
 
@@ -137,10 +156,16 @@ The last row is a worst case: those test GIFs change every pixel on every frame.
 
 ## Saved settings
 
-Everything is saved in `overlays.json` next to the app, per image: position, width, opacity, rotation, flip, default facing (plus the current facing, written for other tools to read), sharp pixels, hotkey, and the movement settings with the path points and the walk in progress. Positions of path points are in physical screen pixels.
+Everything is saved in `overlays.json` next to the app, per image: position, width, opacity, rotation, flip, default facing (plus the current facing, written for other tools to read), sharp pixels, hotkey, and the movement settings with the path points and the walk in progress. Also saved, for all images: the areas and the *Show areas* setting. Positions of path points and areas are in physical screen pixels.
 
 ## Tuning
 
 If you'd rather trade more memory for less CPU, or the other way round, change `PerGifCacheBytes` and `TotalCacheBytes` at the top of [`OverlayManager.cs`](OverlayManager.cs).
 
 Moving images update their position 30 times a second (`MovesPerSecond` in [`Wanderer.cs`](Wanderer.cs)). Each move makes the app wait for the screen redraw of the moved window, which takes longer the more GIFs are showing, so a higher number makes the movement smoother but the app slower to respond.
+
+
+### TOADD
+
+Screensaver like functionality and an option to make one yourself.
+Fix win license for real fullscreen mode

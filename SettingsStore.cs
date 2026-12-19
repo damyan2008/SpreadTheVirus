@@ -27,6 +27,23 @@ sealed class PathPoint
     public bool Flip { get; set; }
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<AreaKind>))]
+enum AreaKind { KeepIn, Avoid }
+
+// A global rectangle on screen, in physical px, that random walks stay inside (KeepIn) or out
+// of (Avoid). Only active areas apply, and only to images with UseAreas on.
+sealed class Area
+{
+    public const int MinSize = 16;
+    public string Name { get; set; } = "";
+    public AreaKind Kind { get; set; }
+    public bool Active { get; set; } = true;
+    public int X { get; set; }
+    public int Y { get; set; }
+    public int Width { get; set; }
+    public int Height { get; set; }
+}
+
 // "Move randomly" / "Follow manual path" settings and the walk in progress, so it carries on
 // after a restart. Only one of the two modes is on at a time.
 sealed class MovementSettings
@@ -38,6 +55,10 @@ sealed class MovementSettings
     // The monitors random walks may go to, by device name ("\\.\DISPLAY1"); null = all monitors.
     // If none of them is connected, it uses all.
     public List<string>? Monitors { get; set; }
+    // Random walks obey the active areas: stay inside keep-in areas, go around avoid areas.
+    public bool UseAreas { get; set; } = true;
+    // Random walks around areas: the corners still to go after the current target (physical px).
+    public List<PathPoint>? Route { get; set; }
     // Follow the manual path: point by point to the end, then back (pausing only at both ends).
     public bool FollowPath { get; set; }
     public List<PathPoint>? Path { get; set; }
@@ -109,6 +130,10 @@ sealed class SettingsStore
         public Dictionary<string, FolderEntry> Folders { get; set; } = new();
         // Keep the overlays above fullscreen games (applies to all of them).
         public bool FullscreenOverlay { get; set; }
+        // Keep-in / avoid areas for random walks (applies to all images).
+        public List<Area>? Areas { get; set; }
+        // Draw the areas on screen.
+        public bool ShowAreas { get; set; }
     }
 
     readonly string path;
@@ -120,6 +145,8 @@ sealed class SettingsStore
     public string FilePath => path;
 
     public bool FullscreenOverlay { get; set; }
+    public List<Area> Areas { get; private set; } = new();
+    public bool ShowAreas { get; set; }
 
     public OverlayEntry Get(string key)
     {
@@ -186,6 +213,8 @@ sealed class SettingsStore
                 images = new(loaded.Images, StringComparer.OrdinalIgnoreCase);
                 folders = new(loaded.Folders, StringComparer.OrdinalIgnoreCase);
                 FullscreenOverlay = loaded.FullscreenOverlay;
+                Areas = loaded.Areas?.Where(a => a != null).ToList() ?? new();
+                ShowAreas = loaded.ShowAreas;
             }
             else
             {
@@ -207,6 +236,8 @@ sealed class SettingsStore
             var data = new FileFormat
             {
                 FullscreenOverlay = FullscreenOverlay,
+                Areas = Areas.Count > 0 ? Areas : null,
+                ShowAreas = ShowAreas,
                 Images = images.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value),
                 Folders = folders.Where(kv => kv.Value.HotKey != null).OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(kv => kv.Key, kv => kv.Value),

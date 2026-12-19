@@ -75,7 +75,8 @@ sealed class ManagerWindow : Window
     Image? previewImage;
     TextBlock? titleText, infoText, stateText, opacityValue, rotationValue, facingText;
     ComboBox? defaultFacingBox;
-    CheckBox? moveCheck, followCheck;
+    CheckBox? moveCheck, followCheck, useAreasCheck;
+    AreaManagerWindow? areaWindow;
     StackPanel? monitorPanel;
     TextBlock? monitorNote;
     CheckBox? allMonitorsCheck;
@@ -118,6 +119,10 @@ sealed class ManagerWindow : Window
             "another window comes to the front. No injection into games. Works with borderless and most Windows 10/11 " +
             "fullscreen games; true exclusive fullscreen can't be drawn over.\nOff: normal always-on-top.";
         toolbar.Children.Add(fullscreenToggle);
+        var areasButton = MakeButton("Areas", OpenAreas);
+        areasButton.Margin = new Thickness(6, 0, 6, 4);
+        areasButton.ToolTip = "Keep-in and avoid areas for random walks (for all images).";
+        toolbar.Children.Add(areasButton);
         toolbar.Children.Add(Gap());
         toolbar.Children.Add(MakeButton("Show all", manager.ShowAll));
         toolbar.Children.Add(MakeButton("Hide all", manager.HideAll));
@@ -232,6 +237,7 @@ sealed class ManagerWindow : Window
         OverlayManager.Logged += OnLogged;
         manager.TreeChanged += BuildTree;
         manager.StateChanged += RefreshStates;
+        manager.AreasChanged += UpdateDetails;
         manager.OverlayChanged += key =>
         {
             if (selected is { IsFolder: false } node && node.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
@@ -245,6 +251,19 @@ sealed class ManagerWindow : Window
         if (OverlayManager.LogLines.Count > 0) statusText.Text = OverlayManager.LogLines[^1];
         BuildTree();
         RefreshStates();
+    }
+
+    void OpenAreas()
+    {
+        if (areaWindow != null)
+        {
+            if (areaWindow.WindowState == WindowState.Minimized) areaWindow.WindowState = WindowState.Normal;
+            areaWindow.Activate();
+            return;
+        }
+        areaWindow = new AreaManagerWindow(manager, this);
+        areaWindow.Closed += (_, _) => areaWindow = null;
+        areaWindow.Show();
     }
 
     // --- Tree ------------------------------------------------------------------
@@ -565,7 +584,7 @@ sealed class ManagerWindow : Window
         previewImage = null;
         titleText = infoText = stateText = opacityValue = rotationValue = facingText = null;
         defaultFacingBox = null;
-        moveCheck = followCheck = allMonitorsCheck = null;
+        moveCheck = followCheck = useAreasCheck = allMonitorsCheck = null;
         monitorPanel = null;
         monitorNote = null;
         monitorChecks.Clear();
@@ -710,6 +729,14 @@ sealed class ManagerWindow : Window
         panel.Children.Add(monitorPanel);
         monitorNote = new TextBlock { Foreground = Brushes.Gray, Margin = new Thickness(20, 2, 0, 0), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         panel.Children.Add(monitorNote);
+        useAreasCheck = new CheckBox
+        {
+            Content = "Use areas (stay in green, go around red)",
+            Margin = new Thickness(20, 4, 0, 0),
+            ToolTip = "Random walks obey the active areas (toolbar: Areas).",
+        };
+        useAreasCheck.Click += (_, _) => manager.SetUseAreas(key, useAreasCheck.IsChecked == true);
+        panel.Children.Add(useAreasCheck);
         followCheck = new CheckBox
         {
             Content = "Follow manual path",
@@ -976,6 +1003,9 @@ sealed class ManagerWindow : Window
         bool following = move.FollowPath && pathPoints >= 2;
         moveCheck!.IsChecked = move.Enabled;
         UpdateMonitorChecks(key, move);
+        useAreasCheck!.IsChecked = move.UseAreas;
+        int activeAreas = manager.Areas.Count(a => a.Active);
+        useAreasCheck.Content = $"Use areas (stay in green, go around red) - {(activeAreas == 0 ? "none active" : $"{activeAreas} active")}";
         followCheck!.IsChecked = move.FollowPath;
         followCheck.IsEnabled = pathPoints >= 2;
         followCheck.Content = pathPoints >= 2 ? $"Follow manual path ({pathPoints} points{(move.Loop ? ", loop" : "")})" : "Follow manual path (no path yet)";
@@ -984,9 +1014,10 @@ sealed class ManagerWindow : Window
         moveStateText!.Text = !move.Enabled && !following ? (window == null ? "Show it to draw a path." : "Stays where you put it.")
             : hidden ? "Hidden: not moving; it carries on when shown."
             : manager.EditMode ? "Frozen while in edit mode."
+            : manager.AreaEditMode ? "Paused while in area edit mode."
             : move.TargetX != null
                 ? following ? $"Walking to point {move.PathIndex + 1} of {pathPoints}{(move.PathForward ? "" : " (on the way back)")}."
-                            : $"Walking to {move.TargetX:0}, {move.TargetY:0}."
+                            : $"Walking to {move.TargetX:0}, {move.TargetY:0}{(move.Route is { Count: > 0 } r ? $" ({r.Count} more turn{(r.Count == 1 ? "" : "s")} around the areas)" : "")}."
             : $"Pausing ({move.PauseRemaining:0.#} s left).";
         speedSlider!.Value = Math.Clamp(move.Speed, speedSlider.Minimum, speedSlider.Maximum);
         speedValue!.Text = $"{move.Speed:0} px/s";

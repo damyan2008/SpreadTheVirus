@@ -41,6 +41,8 @@ sealed class OverlayManager
     bool hotKeysSuspended;
     bool editHotKeyFailed;
     bool editMode;
+    bool areaEditMode;
+    readonly AreaLayer areaLayer;
     List<string> files = new();
     List<string> folders = new();
 
@@ -66,6 +68,7 @@ sealed class OverlayManager
     public event Action<string>? OverlayChanged;   // an overlay was moved, resized, etc.
     public event Action<string>? SelectRequested;  // an overlay was clicked in edit mode
     public event Action? WindowRequested;          // "Open manager" in an overlay's menu
+    public event Action? AreasChanged;             // areas added, removed or changed; area modes
 
     public OverlayManager(string assetsDir)
     {
@@ -81,6 +84,7 @@ sealed class OverlayManager
             trimTimer.Stop();
             if (loading.Count == 0) TrimMemory();
         };
+        areaLayer = new AreaLayer(this);
     }
 
     public string AssetsDir => assetsDir;
@@ -125,6 +129,7 @@ sealed class OverlayManager
         watcher.EnableRaisingEvents = true;
 
         TopmostKeeper.SetEnabled(settings.FullscreenOverlay);
+        areaLayer.Refresh();
         RegisterHotKeys();
         if (editHotKeyFailed)
             Log("WARNING: Ctrl+Alt+O is already taken by another program. Use the Edit mode button instead.");
@@ -134,6 +139,8 @@ sealed class OverlayManager
     {
         SaveNow();
         TopmostKeeper.SetEnabled(false);
+        AreaDrawer.CancelActive();
+        areaLayer.CloseAll();
         hotKeys?.Dispose();
         watcher?.Dispose();
     }
@@ -254,6 +261,7 @@ sealed class OverlayManager
         else if (restart)
         {
             movement.TargetX = movement.TargetY = null;
+            movement.Route = null;
             movement.PauseRemaining = 0;
         }
         AfterEdit(key);
@@ -279,6 +287,14 @@ sealed class OverlayManager
         SetMovement(key, m => m.Monitors = chosen, restart: random);
         Log(chosen == null ? $"{key} walks on all monitors."
             : $"{key} walks on {string.Join(", ", chosen.Select(d => d.Replace(@"\\.\", "")))}.");
+    }
+
+    // Whether this image's random walks obey the active areas.
+    public void SetUseAreas(string key, bool on)
+    {
+        bool random = settings.Get(key).Movement.Enabled;
+        SetMovement(key, m => m.UseAreas = on, restart: random);
+        Log(on ? $"{key} follows the areas." : $"{key} ignores the areas.");
     }
 
     public void SetFollowPath(string key, bool on)
@@ -395,6 +411,7 @@ sealed class OverlayManager
     public void SetEditMode(bool on)
     {
         if (editMode == on) return;
+        if (on) SetAreaEditMode(false); // one edit mode at a time: both grab the mouse on screen
         editMode = on;
         foreach (var window in windows.Values) window.SetEditMode(on);
         Log(on
@@ -402,6 +419,100 @@ sealed class OverlayManager
             : "Edit mode OFF: overlays are click-through.");
         if (!on) SaveNow();
         StateChanged?.Invoke();
+    }
+
+    // --- Areas ---------------------------------------------------------------
+
+    public IReadOnlyList<Area> Areas => settings.Areas;
+    public bool AreaEditMode => areaEditMode;
+    public bool ShowAreas => settings.ShowAreas;
+    // Random walks of images with UseAreas on go by the areas.
+    public bool AreasApply => AreaMap.AnyActive(settings.Areas);
+
+    // Lets the user drag a rectangle on screen, then adds it as a new area.
+    public void StartAreaDrawing(AreaKind kind)
+    {
+        AreaDrawer.Start(kind, rect =>
+        {
+            if (rect is not { } r)
+            {
+                Log("Area drawing cancelled.");
+                return;
+            }
+            var (x, y, w, h) = r;
+            string prefix = kind == AreaKind.KeepIn ? "Keep in" : "Avoid";
+            int number = 1;
+            while (settings.Areas.Any(a => a.Name == $"{prefix} {number}")) number++;
+            var area = new Area { Name = $"{prefix} {number}", Kind = kind, X = x, Y = y, Width = w, Height = h };
+            settings.Areas.Add(area);
+            Log($"Added area \"{area.Name}\": {w} × {h} px at {x}, {y}.");
+            AfterAreasEdit();
+            SaveNow();
+        });
+    }
+
+    public void RemoveArea(Area area)
+    {
+        if (!settings.Areas.Remove(area)) return;
+        Log($"Removed area \"{area.Name}\".");
+        AfterAreasEdit();
+        SaveNow();
+    }
+
+    // Any change to an area (position, size, kind, active, name) goes through here.
+    public void ChangeArea(Area area, Action<Area> change)
+    {
+        if (!settings.Areas.Contains(area)) return;
+        var before = (area.Name, area.Kind, area.Active, area.X, area.Y, area.Width, area.Height);
+        change(area);
+        area.Width = Math.Max(Area.MinSize, area.Width);
+        area.Height = Math.Max(Area.MinSize, area.Height);
+        area.Name = area.Name.Trim();
+        if (before == (area.Name, area.Kind, area.Active, area.X, area.Y, area.Width, area.Height)) return;
+        AfterAreasEdit();
+    }
+
+    public void SetShowAreas(bool on)
+    {
+        settings.ShowAreas = on;
+        areaLayer.Refresh();
+        SaveNow();
+        AreasChanged?.Invoke();
+    }
+
+    // Area edit mode: areas can be moved and resized on screen, and all movement is paused.
+    public void SetAreaEditMode(bool on)
+    {
+        if (areaEditMode == on) return;
+        if (on)
+        {
+            AreaDrawer.CancelActive();
+            SetEditMode(false);
+        }
+        areaEditMode = on;
+        foreach (var window in windows.Values) window.UpdateFrozen();
+        areaLayer.Refresh();
+        if (!on) ReplanWalks();
+        Log(on ? "Area edit mode ON: all movement paused. Drag an area to move it, drag its edges or corners to resize, right-click for a menu, hold Ctrl to click through."
+               : "Area edit mode OFF.");
+        SaveNow();
+        StateChanged?.Invoke();
+        AreasChanged?.Invoke();
+    }
+
+    void AfterAreasEdit()
+    {
+        AreaMap.Invalidate();
+        areaLayer.Refresh();
+        if (!areaEditMode) ReplanWalks(); // in area edit mode: once, when it ends
+        SaveSoon();
+        AreasChanged?.Invoke();
+    }
+
+    // Walks in progress were planned around the old areas: plan them again.
+    void ReplanWalks()
+    {
+        foreach (var window in windows.Values) window.ReplanAroundAreas();
     }
 
     // --- Hotkeys -------------------------------------------------------------

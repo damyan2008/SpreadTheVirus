@@ -19,6 +19,9 @@ namespace OnScreenGifs;
 // wall that turns it around. Facing its way is still checked after, so on level ground a flip
 // that would make it walk backwards gets turned back.
 //
+// Random walks also obey the global areas (AreaMap) when the image's UseAreas is on: they stay
+// inside the keep-in areas and go around the avoid areas, walking a route of straight legs.
+//
 // Works in physical screen pixels through Win32, so a walk from one monitor to another with a
 // different scale stays correct. Targets are where the overlay's CENTER should go. The position
 // is kept as a double so slow speeds (under one pixel per frame) still move smoothly.
@@ -37,6 +40,7 @@ sealed class Wanderer : IDisposable
     bool frozen;
     bool disposed;
     bool facedUpsideDown; // UpsideDown when the facing was last set
+    string? lastProblem;  // why the last random walk around the areas couldn't be planned (logged once)
 
     public Wanderer(OverlayWindow window, MovementSettings settings)
     {
@@ -103,8 +107,15 @@ sealed class Wanderer : IDisposable
         pauseTimer.Stop();
         running = false;
         settings.TargetX = settings.TargetY = null;
+        settings.Route = null;
         settings.PauseRemaining = 0;
         Update();
+    }
+
+    // The areas changed: a random walk in progress is replanned from where it is now.
+    public void ReplanAroundAreas()
+    {
+        if (settings.Enabled && settings.UseAreas && settings.TargetX != null) Restart();
     }
 
     // Seconds of pause left, for saving.
@@ -141,7 +152,13 @@ sealed class Wanderer : IDisposable
     void StartWalk()
     {
         if (!running) return;
-        if (!PickTarget()) return;
+        if (!PickTarget())
+        {
+            // Nowhere to go for now (e.g. boxed in by areas): try again after a pause.
+            settings.TargetX = settings.TargetY = null;
+            StartPause(Math.Max(3, NextPause()));
+            return;
+        }
         if (PathMode && !settings.Loop) PoseTo(WalkingPose()); // first: it changes which way it should face
         FaceTowardsTarget();
         window.SaveSoon();
@@ -195,6 +212,17 @@ sealed class Wanderer : IDisposable
         }
 
         if (!arrived) return true;
+        if (!PathMode && settings.Route is { Count: > 0 } route)
+        {
+            // A corner of a route around the areas: on to the next leg without pausing.
+            settings.TargetX = route[0].X;
+            settings.TargetY = route[0].Y;
+            route.RemoveAt(0);
+            if (route.Count == 0) settings.Route = null;
+            FaceTowardsTarget();
+            window.SaveSoon();
+            return true;
+        }
         settings.TargetX = settings.TargetY = null;
         window.SaveSoon();
         if (PathMode)
@@ -272,6 +300,7 @@ sealed class Wanderer : IDisposable
 
     bool PickTarget()
     {
+        settings.Route = null;
         if (PathMode)
         {
             var point = settings.Path![Math.Clamp(settings.PathIndex, 0, settings.Path.Count - 1)];
@@ -288,6 +317,23 @@ sealed class Wanderer : IDisposable
 
         var areas = RandomWalkAreas(settings.Monitors);
         if (areas.Count == 0) return false;
+
+        var manager = window.Manager;
+        if (settings.UseAreas && manager.AreasApply)
+        {
+            double scale = VisualTreeHelper.GetDpi(window).DpiScaleX;
+            var route = AreaMap.PlanRandom(manager.Areas, Native.Monitors(), rect.Left + w / 2.0, rect.Top + h / 2.0,
+                w / scale, h / scale, areas, out string? problem);
+            if (problem != lastProblem && problem != null)
+                OverlayManager.Log($"{window.Key} can't walk around the areas: {problem}. It tries again after a pause.");
+            lastProblem = problem;
+            if (route is not { Count: > 0 }) return false;
+            settings.TargetX = route[0].X;
+            settings.TargetY = route[0].Y;
+            route.RemoveAt(0);
+            settings.Route = route.Count > 0 ? route : null;
+            return true;
+        }
         double total = 0;
         foreach (var a in areas) total += (double)(a.Right - a.Left) * (a.Bottom - a.Top);
         double pick = Random.Shared.NextDouble() * total;

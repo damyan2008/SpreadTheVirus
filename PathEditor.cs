@@ -255,44 +255,9 @@ static class PathEditor
             return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
         }
 
-        Window MakeHint()
-        {
-            var window = new Window
-            {
-                WindowStyle = WindowStyle.None,
-                AllowsTransparency = true,
-                Background = Brushes.Transparent,
-                Topmost = true,
-                ShowInTaskbar = false,
-                ShowActivated = false,
-                ResizeMode = ResizeMode.NoResize,
-                SizeToContent = SizeToContent.WidthAndHeight,
-                IsHitTestVisible = false,
-                Content = new Border
-                {
-                    Background = new SolidColorBrush(Color.FromArgb(200, 0, 0, 0)),
-                    CornerRadius = new CornerRadius(4),
-                    Padding = new Thickness(10, 5, 10, 5),
-                    Child = new TextBlock
-                    {
-                        Foreground = Brushes.White,
-                        FontSize = 13,
-                        Text = $"Path for {target.Key}:  click = add point   ·   Ctrl = straight line   ·   click the first O = close loop   ·   right-click / Enter = finish   ·   " +
-                               "Backspace = undo   ·   Esc = cancel",
-                    },
-                },
-            };
-            window.SourceInitialized += (_, _) => MarkWindow.MakeClickThrough(window);
-            window.Loaded += (_, _) =>
-            {
-                var area = SystemParameters.WorkArea;
-                window.Left = area.Left + (area.Width - window.ActualWidth) / 2;
-                window.Top = area.Top + 12;
-            };
-            window.Left = -10000; // off screen until measured
-            window.Show();
-            return window;
-        }
+        Window MakeHint() => MarkWindow.ShowHint(
+            $"Path for {target.Key}:  click = add point   ·   Ctrl = straight line   ·   click the first O = close loop   ·   right-click / Enter = finish   ·   " +
+            "Backspace = undo   ·   Esc = cancel");
     }
 }
 
@@ -416,6 +381,40 @@ sealed class MarkWindow : Window
         }
     }
 
+    // A click-through text bar at the top of the primary monitor's work area. Close it when done.
+    public static Window ShowHint(string text)
+    {
+        var window = new Window
+        {
+            WindowStyle = WindowStyle.None,
+            AllowsTransparency = true,
+            Background = Brushes.Transparent,
+            Topmost = true,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+            ResizeMode = ResizeMode.NoResize,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            IsHitTestVisible = false,
+            Content = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(200, 0, 0, 0)),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(10, 5, 10, 5),
+                Child = new TextBlock { Foreground = Brushes.White, FontSize = 13, Text = text },
+            },
+        };
+        window.SourceInitialized += (_, _) => MakeClickThrough(window);
+        window.Loaded += (_, _) =>
+        {
+            var area = SystemParameters.WorkArea;
+            window.Left = area.Left + (area.Width - window.ActualWidth) / 2;
+            window.Top = area.Top + 12;
+        };
+        window.Left = -10000; // off screen until measured
+        window.Show();
+        return window;
+    }
+
     public static void MakeClickThrough(Window window)
     {
         IntPtr hwnd = new WindowInteropHelper(window).Handle;
@@ -462,7 +461,8 @@ static class Native
     const uint MONITORINFOF_PRIMARY = 1;
 
     // Device is Windows' name for the display ("\\.\DISPLAY1"); it identifies a monitor in the settings.
-    public sealed record Monitor(string Device, RECT Bounds, RECT Work, bool Primary)
+    // Scale = the monitor's display scale (1.25 at 125%).
+    public sealed record Monitor(string Device, RECT Bounds, RECT Work, bool Primary, double Scale)
     {
         public string ShortName => Device.StartsWith(@"\\.\", StringComparison.Ordinal) ? Device[4..] : Device;
     }
@@ -486,6 +486,7 @@ static class Native
     [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string? name);
     [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
 
     // Every connected monitor, left to right, in physical px. Work = the screen minus the taskbar.
@@ -496,7 +497,15 @@ static class Native
         {
             var info = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
             if (GetMonitorInfo(monitor, ref info))
-                list.Add(new Monitor(info.szDevice ?? "", info.rcMonitor, info.rcWork, (info.dwFlags & MONITORINFOF_PRIMARY) != 0));
+            {
+                double scale = 1;
+                try
+                {
+                    if (GetDpiForMonitor(monitor, 0 /* MDT_EFFECTIVE_DPI */, out uint dpiX, out _) == 0 && dpiX > 0) scale = dpiX / 96.0;
+                }
+                catch (Exception) { } // shcore missing: assume 100%
+                list.Add(new Monitor(info.szDevice ?? "", info.rcMonitor, info.rcWork, (info.dwFlags & MONITORINFOF_PRIMARY) != 0, scale));
+            }
             return true;
         }, IntPtr.Zero);
         list.Sort((a, b) => a.Bounds.Left != b.Bounds.Left ? a.Bounds.Left.CompareTo(b.Bounds.Left) : a.Bounds.Top.CompareTo(b.Bounds.Top));
